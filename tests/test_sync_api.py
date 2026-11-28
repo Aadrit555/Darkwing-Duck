@@ -32,12 +32,14 @@ class _FakeRoute:
         self.request = request
         self.continued = False
         self.aborted = False
+        self.abort_code: str | None = None
 
     def continue_(self) -> None:
         self.continued = True
 
-    def abort(self) -> None:
+    def abort(self, error_code: str = "failed") -> None:
         self.aborted = True
+        self.abort_code = error_code
 
 
 class _FakeResponse:
@@ -91,6 +93,7 @@ class Page:
             nav_route = _FakeRoute(_FakeRequest(url, nav=True))
             self._route_handler(nav_route)
             if nav_route.aborted:
+                assert nav_route.abort_code == "aborted"
                 raise RuntimeError("Page.goto: net::ERR_ABORTED")
             assert nav_route.continued
 

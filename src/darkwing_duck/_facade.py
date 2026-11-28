@@ -49,6 +49,14 @@ def is_wrapped_type(obj: Any) -> bool:
     return type(obj).__name__ in WRAPPED_TYPES
 
 
+def call_route_abort(route: Any) -> Any:
+    """Abort a Playwright route with 'aborted' error code, falling back for zero-arg mocks."""
+    try:
+        return route.abort("aborted")
+    except TypeError:
+        return route.abort()
+
+
 def is_navigation_request(request: Any) -> bool:
     """Safely check whether a Playwright Request is a navigation request."""
     checker = getattr(request, "is_navigation_request", None)

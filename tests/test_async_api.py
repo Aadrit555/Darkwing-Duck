@@ -33,12 +33,14 @@ class _FakeAsyncRoute:
         self.request = request
         self.continued = False
         self.aborted = False
+        self.abort_code: str | None = None
 
     async def continue_(self) -> None:
         self.continued = True
 
-    async def abort(self) -> None:
+    async def abort(self, error_code: str = "failed") -> None:
         self.aborted = True
+        self.abort_code = error_code
 
 
 class _FakeAsyncResponse:
@@ -89,6 +91,7 @@ class Page:
             nav_route = _FakeAsyncRoute(_FakeAsyncRequest(url, nav=True))
             await self._route_handler(nav_route)
             if nav_route.aborted:
+                assert nav_route.abort_code == "aborted"
                 raise RuntimeError("Page.goto: net::ERR_ABORTED")
             assert nav_route.continued
 

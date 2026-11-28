@@ -13,6 +13,7 @@ from ._facade import (
     NAVIGATION_DIRECT_METHODS,
     PageState,
     PageStateRegistry,
+    call_route_abort,
     is_navigation_request,
     is_wrapped_type,
     raise_for_verdict,
@@ -75,7 +76,7 @@ async def _ensure_page_guards_async(state: PageState) -> None:
             except PolicyViolation as exc:
                 state.record_blocked(exc)
                 with contextlib.suppress(Exception):
-                    await _maybe_await(route.abort())
+                    await _maybe_await(call_route_abort(route))
                 return
 
             with contextlib.suppress(Exception):

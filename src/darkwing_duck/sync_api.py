@@ -11,6 +11,7 @@ from ._facade import (
     NAVIGATION_DIRECT_METHODS,
     PageState,
     PageStateRegistry,
+    call_route_abort,
     is_navigation_request,
     is_wrapped_type,
     raise_for_verdict,
@@ -63,7 +64,7 @@ def _install_page_guards(raw_page: Any, state: PageState) -> None:
         except PolicyViolation as exc:
             state.record_blocked(exc)
             with contextlib.suppress(Exception):
-                route.abort()
+                call_route_abort(route)
             return
 
         with contextlib.suppress(Exception):

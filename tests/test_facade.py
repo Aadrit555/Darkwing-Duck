@@ -7,6 +7,7 @@ import pytest
 from darkwing_duck._facade import (
     PageState,
     PageStateRegistry,
+    call_route_abort,
     extract_response_info,
     is_navigation_request,
     is_wrapped_type,
@@ -144,3 +145,29 @@ def test_inspect_challenge_markup_and_raise_for_verdict() -> None:
         raise_for_verdict(Verdict(kind="server_error", status=502))
 
     raise_for_verdict(Verdict(kind="ok", status=200))
+
+
+def test_call_route_abort_prefers_aborted_code_with_zero_arg_fallback() -> None:
+    class _CodeRoute:
+        def __init__(self) -> None:
+            self.code: str | None = None
+
+        def abort(self, error_code: str = "failed") -> str:
+            self.code = error_code
+            return error_code
+
+    class _ZeroArgRoute:
+        def __init__(self) -> None:
+            self.called = False
+
+        def abort(self) -> str:
+            self.called = True
+            return "ok"
+
+    r1 = _CodeRoute()
+    assert call_route_abort(r1) == "aborted"
+    assert r1.code == "aborted"
+
+    r2 = _ZeroArgRoute()
+    assert call_route_abort(r2) == "ok"
+    assert r2.called is True
