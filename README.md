@@ -1,3 +1,11 @@
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="assets/logo-dark.jpg" />
+    <source media="(prefers-color-scheme: light)" srcset="assets/logo-light.jpg" />
+    <img alt="Darkwing-Duck logo" src="assets/logo-light.jpg" width="480" />
+  </picture>
+</p>
+
 # Darkwing-Duck
 
 **A policy-first Playwright facade.** Darkwing-Duck is deliberately not an anti-detect browser. It does not spoof browser fingerprints, hide automation, solve CAPTCHAs, or defeat Cloudflare/WAF controls. Its job is to make authorized automation more diagnosable and predictable: check navigation policy, pace requests, stop on blocks, and produce an audit trail.

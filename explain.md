@@ -143,6 +143,9 @@ Darkwing-Duck/
 ├── examples/
 │   ├── async_example.py
 │   └── sync_example.py
+├── assets/
+│   ├── logo-dark.jpg
+│   └── logo-light.jpg
 └── tests/
     ├── test_async_api.py
     ├── test_audit.py
