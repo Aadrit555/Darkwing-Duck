@@ -6,35 +6,43 @@
   </picture>
 </p>
 
-# Darkwing-Duck
+# 🦆 Darkwing-Duck
 
-**A policy-first Playwright facade.** Darkwing-Duck is deliberately not an anti-detect browser. It does not spoof browser fingerprints, hide automation, solve CAPTCHAs, or defeat Cloudflare/WAF controls. Its job is to make authorized automation more diagnosable and predictable: check navigation policy, pace requests, stop on blocks, and produce an audit trail.
+[![Python 3.10+](https://img.shields.io/badge/python-3.10%2B-blue.svg)](https://www.python.org/downloads/)
+[![License: MIT](https://img.shields.io/badge/license-MIT-green.svg)](./LICENSE)
+[![Status: Alpha](https://img.shields.io/badge/status-alpha-orange.svg)](./explain.md)
 
-## Why it is different
+> *A policy-first Playwright facade for authorized automation — bounded, diagnosable, and built to stand down safely rather than evade controls.*
 
-Stealth and anti-detect browser projects focus on changing the browser's observable identity. Darkwing-Duck takes a different engineering direction:
+---
 
-- **Policy at the navigation boundary:** host allowlists, `robots.txt` checks, and per-host pacing apply to browser navigations, including link-driven navigations caught by Playwright routing.
-- **Stand down, don't escalate:** challenge pages, HTTP 429, 401/403, and server errors become typed exceptions. Darkwing-Duck does not retry around them or attempt to solve them.
-- **Actionable diagnostics:** a privacy-preserving audit ledger records decisions and response classifications without recording cookies, request bodies, or URL query strings.
-- **Playwright-shaped imports:** sync and async entry points retain the familiar `sync_playwright()` / `async_playwright()` workflow for common browser, context, page, frame, and locator operations.
-- **Operator-controlled recovery:** a developer can pause in headed mode and arrange an allowlist or official API integration with the site owner.
+## 🌟 Highlights
 
-## Install
+- **Navigation policy boundary:** Enforce optional host allowlists (`example.com`, `*.example.com`), `robots.txt` rules, and per-host pacing automatically across `goto()` and link-driven navigations.
+- **Stand down, don't escalate:** Turn Cloudflare `cf-mitigated: challenge` headers, known challenge markup, HTTP `429` (`Retry-After`), `401`/`403`, and `5xx` responses into typed Python exceptions instead of blind retries.
+- **Privacy-preserving audit trail:** Record sanitized origins (`scheme://host[:port]`), status codes, and decisions in memory or JSON Lines — omitting paths, query strings, credentials, cookies, and page bodies.
+- **Familiar Playwright ergonomics:** Drop in `sync_playwright(policy=...)` or `async_playwright(policy=...)` with minimal changes to existing browser, context, page, frame, and locator code.
+- **Built-in log diagnostics:** Summarize persisted JSON Lines runs and get actionable next steps with `darkwing-duck report`.
 
-```bash
-python -m pip install -e '.[playwright]'
-python -m playwright install chromium
-```
+---
 
-For development and tests:
+## ℹ️ Overview
 
-```bash
-python -m pip install -e '.[playwright,test,dev]'
-pytest
-```
+Ordinary Playwright scripts often fail with generic navigation errors when a destination rate-limits requests, disallows a path in `robots.txt`, or serves a challenge page. Retrying blindly adds unnecessary load and hides the root cause.
 
-## Synchronous usage
+Darkwing-Duck wraps common Playwright workflows to make authorized automation predictable and transparent. Rather than spoofing browser fingerprints or bypassing anti-bot protections like stealth-browser projects, Darkwing-Duck verifies local policy before navigation, classifies server refusal signals, logs sanitized diagnostics, and hands control back to your code or an operator (`page.pause()`).
+
+For full architecture notes, module responsibilities, and engineering trade-offs, read [explain.md](./explain.md).
+
+### ✍️ Authors
+
+Created by [@Aadrit555](https://github.com/Aadrit555) and contributors under the [MIT License](./LICENSE).
+
+---
+
+## 🚀 Usage
+
+Keep your existing Playwright flow and attach a [`Policy`](./explain.md#8-configuration-the-policy-object):
 
 ```python
 from darkwing_duck import ChallengeEncountered, Policy, RateLimited
@@ -54,17 +62,16 @@ with sync_playwright(policy=policy) as p:
         page.goto("https://example.com")
         page.get_by_role("link", name="More information").click()
     except ChallengeEncountered:
-        # Stop automation. An authorized operator may inspect the page manually.
-        # Do not attempt to solve or bypass the challenge in code.
+        # Stop automation; let an authorized operator inspect manually.
         page.pause()
     except RateLimited as exc:
-        print(f"Server asked us to slow down; retry-after={exc.retry_after}")
+        print(f"Slow down; retry-after={exc.retry_after}")
     finally:
         print(policy.audit.summary())
         browser.close()
 ```
 
-## Asynchronous usage
+### Asynchronous workflow
 
 ```python
 import asyncio
@@ -83,7 +90,6 @@ async def main() -> None:
         try:
             await page.goto("https://example.com")
         except ChallengeEncountered:
-            # Human review only; never automate the challenge-solving step.
             await page.pause()
         finally:
             print(policy.audit.summary())
@@ -94,40 +100,68 @@ if __name__ == "__main__":
     asyncio.run(main())
 ```
 
-## API surface
+### CLI diagnostics
 
-- `Policy(...)`: host allowlist, `robots.txt` policy, per-host request pacing, and JSON Lines audit destination.
-- `sync_playwright(policy=...)`: synchronous Playwright facade (`darkwing_duck.sync_api`).
-- `async_playwright(policy=...)`: asynchronous Playwright facade (`darkwing_duck.async_api`).
-- Typed exceptions (`DarkwingDuckError` hierarchy): `UnsupportedScheme`, `HostNotAllowed`, `RobotsDenied`, `RobotsUnavailable`, `ChallengeEncountered`, `RateLimited`, `AccessDenied`, and `ServerFailure`.
-- `policy.audit.events()` / `policy.audit.summary()`: in-memory audit details and counts.
-- `darkwing-duck report path/to/audit.jsonl` (or `python -m darkwing_duck report ...`): summarize a persisted JSON Lines run and print suggested next steps.
+Inspect a recorded JSON Lines audit file and get operator recommendations:
 
-## Policy behavior
+```bash
+darkwing-duck report artifacts/darkwing-duck.jsonl
+```
 
-1. Only absolute `http://` and `https://` navigations with a valid host/port are allowed.
-2. When configured, destination hosts must match `allowed_hosts`. Wildcards such as `*.example.com` match the apex host and subdomains, case-insensitively.
-3. `robots.txt` is checked before navigation when `respect_robots=True`. HTTP 404 is treated as no published rules. Fetch failures are fail-closed by default; set `robots_error_mode="allow"` only when you have a documented reason.
-4. Navigation requests are paced independently per host. The default is `0.5` navigations/second (one every two seconds).
-5. A challenge signal is a stop condition. `cf-mitigated: challenge`, known challenge markup markers, HTTP 429, 401/403, and 5xx responses are surfaced as typed exceptions; Darkwing-Duck does not rotate identities, retry around controls, or solve challenges.
-6. The audit log records sanitized origins (`scheme://host[:port]`), statuses, decisions, and timestamps. It deliberately omits paths, query strings, credentials, cookies, headers, page content, and form data.
+More runnable scripts live in [`examples/sync_example.py`](./examples/sync_example.py) and [`examples/async_example.py`](./examples/async_example.py).
 
-## Important compatibility notes
+---
 
-This is an **alpha facade**, not a drop-in replacement guarantee for every Playwright edge case. It wraps `Playwright`, `BrowserType`, `Browser`, `BrowserContext`, `Page`, `Frame`, `Locator`, and `FrameLocator` objects. It does not currently wrap every Playwright object or every possible navigation mechanism (for example, raw CDP sessions, service-worker-initiated requests, or navigations performed outside the wrapped APIs). Test it against your scripts before adopting it.
+## ⬇️ Installation
 
-The wrapper installs a Playwright route handler (`**/*`) on each wrapped page and hooks new pages on wrapped `BrowserContext` objects. If your existing code also calls `page.route()` or `page.unroute()`, check route ordering carefully. Use Darkwing-Duck only on sites you are authorized to automate and comply with their terms and access policies.
+Requires **Python 3.10+** (Windows, macOS, or Linux) and Playwright's Chromium binary:
 
-## What it intentionally does not do
+```bash
+pip install -e ".[playwright]"
+python -m playwright install chromium
+```
 
-- No stealth patches, browser-fingerprint spoofing, user-agent impersonation, proxy rotation, or CDP concealment.
-- No CAPTCHA solving, challenge bypass, or automatic retries after access denial.
-- No randomized mouse/typing behavior intended to make automated activity appear human.
+---
 
-For visual QA and demos, use Playwright's normal headed mode and `slow_mo` launch option, or pause with `page.pause()` so a person can inspect and interact transparently.
+## 🛡️ Policy & Configuration Summary
 
-## Development roadmap
+`Policy(...)` controls how navigations behave before and after each request:
 
-- Add a richer policy hook interface for organization-specific allowlists.
-- Add first-class local test-server fixtures and a compatibility suite against pinned Chromium/Playwright versions.
-- Add additional audit export formats and per-workflow policy profiles.
+- `allowed_hosts`: Optional sequence of exact (`example.com`) or wildcard (`*.example.com`, matching apex and subdomains) hostnames.
+- `respect_robots`: Fetch and cache `<origin>/robots.txt` per host (HTTP 404 = no rules; `robots_error_mode="deny"` fails closed by default, or `"allow"` on documented exceptions).
+- `requests_per_second`: Independent per-host pacing for navigation requests (default `0.5` — one navigation every two seconds).
+- `audit_path`: Optional JSON Lines destination; `policy.audit.events()` and `policy.audit.summary()` are always available in memory.
+- **Typed exceptions (`DarkwingDuckError`):** `UnsupportedScheme`, `HostNotAllowed`, `RobotsDenied`, `RobotsUnavailable`, `ChallengeEncountered`, `RateLimited`, `AccessDenied`, and `ServerFailure`.
+
+---
+
+## ⚠️ Compatibility & Non-Goals
+
+Darkwing-Duck is an **alpha facade**, not a drop-in guarantee for every Playwright edge case:
+
+- Wraps `Playwright`, `BrowserType`, `Browser`, `BrowserContext`, `Page`, `Frame`, `Locator`, and `FrameLocator`. Raw CDP sessions, service workers, and unwrapped types are not governed.
+- Installs a `**/*` page route handler checking `is_navigation_request()`; subresources pass through without pacing, and existing `page.route()` handlers require checking route ordering.
+- **Intentionally excluded:** No fingerprint spoofing, stealth patches, user-agent impersonation, proxy rotation, CAPTCHA solving, challenge bypass, or automated retries after access denial.
+
+---
+
+## 🛠️ Development
+
+Set up an editable install with test, lint, and type-checking tools:
+
+```bash
+pip install -e ".[playwright,test,dev]"
+pytest
+ruff check src tests examples
+mypy src examples
+```
+
+---
+
+## 💭 Feedback and Contributing
+
+Questions, ideas, or bug reports? Jump in:
+
+- Start a conversation in [GitHub Discussions](https://github.com/Aadrit555/Darkwing-Duck/discussions)
+- Report bugs or propose features via [GitHub Issues](https://github.com/Aadrit555/Darkwing-Duck/issues)
+- Review architecture notes in [explain.md](./explain.md) before opening a pull request
