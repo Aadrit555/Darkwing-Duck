@@ -5,7 +5,7 @@ build-backend = "hatchling.build"
 [project]
 name = "darkwing-duck"
 version = "0.1.0"
-description = "A policy-first Playwright facade for diagnosable, bounded browser automation."
+description = "A policy-first native CDP Chromium browser automation library."
 readme = "README.md"
 license = { file = "LICENSE" }
 requires-python = ">=3.10"
@@ -23,12 +23,11 @@ classifiers = [
     "Programming Language :: Python :: 3.13",
     "Topic :: Software Development :: Testing",
 ]
-dependencies = []
+dependencies = [
+    "websockets>=13,<18",
+]
 
 [project.optional-dependencies]
-playwright = [
-    "playwright>=1.45,<2",
-]
 test = [
     "pytest>=8.0",
     "pytest-asyncio>=0.23",
