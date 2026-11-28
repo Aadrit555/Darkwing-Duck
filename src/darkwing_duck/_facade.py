@@ -250,6 +250,23 @@ class PageStateRegistry:
             weakref.WeakKeyDictionary()
         )
         self._fallback_states: dict[int, tuple[Any, PageState]] = {}
+        self._hooked_contexts_weak: weakref.WeakSet[Any] = weakref.WeakSet()
+        self._hooked_contexts_fallback: dict[int, Any] = {}
+
+    def mark_context_hooked(self, raw_context: Any) -> bool:
+        """Mark raw_context as hooked; return True if this is the first call for it."""
+        with self._lock:
+            try:
+                if raw_context in self._hooked_contexts_weak:
+                    return False
+                self._hooked_contexts_weak.add(raw_context)
+                return True
+            except TypeError:
+                ctx_id = id(raw_context)
+                if ctx_id in self._hooked_contexts_fallback:
+                    return False
+                self._hooked_contexts_fallback[ctx_id] = raw_context
+                return True
 
     def get_or_create(self, raw_page: Any) -> PageState:
         """Return the PageState associated with raw_page, creating one if needed."""

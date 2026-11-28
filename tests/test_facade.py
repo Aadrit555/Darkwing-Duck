@@ -97,6 +97,13 @@ def test_page_state_registry_isolates_pages_and_binds_frames() -> None:
     assert state_a.pop_blocked() is None
     assert isinstance(state_b.pop_blocked(), RobotsDenied)
 
+    class BrowserContext:
+        pass
+
+    ctx = BrowserContext()
+    assert registry.mark_context_hooked(ctx) is True
+    assert registry.mark_context_hooked(ctx) is False
+
 
 def test_page_state_deduplicates_identical_response_objects() -> None:
     policy = Policy(respect_robots=False)
