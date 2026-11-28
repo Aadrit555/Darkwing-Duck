@@ -15,7 +15,7 @@ Deterministic, diagnosable, and built for authorized browser workflows.
 
 [![Python 3.10+](https://img.shields.io/badge/python-%3E%3D3.10-blue?logo=python&logoColor=white)](https://www.python.org/)&nbsp;&nbsp;&nbsp;&nbsp;
 [![Playwright 1.45+](https://img.shields.io/badge/playwright-%3E%3D1.45%2C%3C2-2EAD33?logo=playwright&logoColor=white)](https://playwright.dev/python/)&nbsp;&nbsp;&nbsp;&nbsp;
-[![Tests: 37 passing](https://img.shields.io/badge/tests-37%20passing-brightgreen)](./tests)&nbsp;&nbsp;&nbsp;&nbsp;
+[![Tests: 38 passing](https://img.shields.io/badge/tests-38%20passing-brightgreen)](./tests)&nbsp;&nbsp;&nbsp;&nbsp;
 [![Architecture: explain.md](https://img.shields.io/badge/docs-explain.md-blue)](./explain.md)&nbsp;&nbsp;&nbsp;&nbsp;
 [![License: MIT](https://img.shields.io/badge/license-MIT-green)](./LICENSE)
 
