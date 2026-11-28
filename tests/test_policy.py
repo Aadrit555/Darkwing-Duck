@@ -1,0 +1,197 @@
+"""Unit tests for Policy configuration, allowlists, robots.txt compliance, and pacing."""
+
+from __future__ import annotations
+
+import io
+import threading
+import time
+import urllib.error
+import urllib.request
+from email.message import Message
+from pathlib import Path
+from typing import Any
+
+import pytest
+
+from darkwing_duck.exceptions import (
+    HostNotAllowed,
+    RobotsDenied,
+    RobotsUnavailable,
+    UnsupportedScheme,
+)
+from darkwing_duck.policy import Policy
+
+
+class _FakeHTTPResponse:
+    def __init__(self, body: bytes, status: int = 200) -> None:
+        self._body = body
+        self.status = status
+
+    def read(self) -> bytes:
+        return self._body
+
+    def __enter__(self) -> _FakeHTTPResponse:
+        return self
+
+    def __exit__(self, *args: object) -> None:
+        return None
+
+
+def test_policy_validation_rejects_invalid_configs() -> None:
+    with pytest.raises(ValueError, match="requests_per_second"):
+        Policy(requests_per_second=0)
+    with pytest.raises(ValueError, match="requests_per_second"):
+        Policy(requests_per_second=-1)
+    with pytest.raises(ValueError, match="requests_per_second"):
+        Policy(requests_per_second=float("nan"))
+    with pytest.raises(ValueError, match="requests_per_second"):
+        Policy(requests_per_second=True)  # type: ignore[arg-type]
+    with pytest.raises(ValueError, match="robots_error_mode"):
+        Policy(robots_error_mode="ignore")
+    with pytest.raises(ValueError, match="user_agent"):
+        Policy(user_agent="   ")
+    with pytest.raises(ValueError, match="allowed_hosts"):
+        Policy(allowed_hosts="example.com")
+    with pytest.raises(ValueError, match="non-empty"):
+        Policy(allowed_hosts=["example.com", "  "])
+    with pytest.raises(ValueError, match="robots_timeout_seconds"):
+        Policy(robots_timeout_seconds=0)
+    with pytest.raises(ValueError, match="robots_cache_seconds"):
+        Policy(robots_cache_seconds=-0.5)
+
+
+def test_policy_rejects_non_http_schemes() -> None:
+    policy = Policy(respect_robots=False)
+    for bad_url in (
+        "file:///etc/passwd",
+        "data:text/html,<h1>hi</h1>",
+        "javascript:alert(1)",
+        "/relative/path",
+        "http://",
+        "http://example.com:badport/",
+    ):
+        with pytest.raises(UnsupportedScheme):
+            policy.before_navigation(bad_url)
+
+    assert policy.audit.summary()["verdicts"]["unsupported_scheme"] == 6
+
+
+def test_policy_host_allowlist_exact_wildcard_and_ports() -> None:
+    policy = Policy(
+        allowed_hosts=["Exact.COM", "*.sub.example.org"],
+        respect_robots=False,
+        requests_per_second=100.0,
+    )
+    policy.before_navigation("https://exact.com:8443/docs?token=secret")
+    policy.before_navigation("https://sub.example.org/apex")
+    policy.before_navigation("https://api.sub.example.org/v1")
+
+    for disallowed in (
+        "https://other.exact.com/",
+        "https://badsub.example.org/",
+        "https://example.org/",
+    ):
+        with pytest.raises(HostNotAllowed):
+            policy.before_navigation(disallowed)
+
+    events = policy.audit.events()
+    assert all("token=secret" not in str(e) for e in events)
+    assert all("/docs" not in str(e) for e in events)
+    assert policy.audit.summary()["verdicts"] == {"allowed": 3, "host_not_allowed": 3}
+
+
+def test_policy_robots_allow_and_disallow(monkeypatch: pytest.MonkeyPatch) -> None:
+    seen_user_agents: list[str | None] = []
+
+    def fake_urlopen(req: urllib.request.Request, timeout: float = 5.0) -> _FakeHTTPResponse:
+        seen_user_agents.append(req.get_header("User-agent"))
+        return _FakeHTTPResponse(b"User-agent: *\nDisallow: /private/\nAllow: /\n")
+
+    monkeypatch.setattr(urllib.request, "urlopen", fake_urlopen)
+
+    policy = Policy(
+        allowed_hosts=["example.com"],
+        respect_robots=True,
+        requests_per_second=100.0,
+        user_agent="TestBot/1.0",
+    )
+    policy.before_navigation("https://example.com/public")
+    with pytest.raises(RobotsDenied):
+        policy.before_navigation("https://example.com/private/secret")
+
+    # Cached robots parser avoids a second fetch
+    assert len(seen_user_agents) == 1
+    assert seen_user_agents[0] == "TestBot/1.0"
+
+
+def test_policy_robots_404_and_error_modes(monkeypatch: pytest.MonkeyPatch) -> None:
+    def raise_404(req: urllib.request.Request, timeout: float = 5.0) -> Any:
+        raise urllib.error.HTTPError(req.full_url, 404, "Not Found", Message(), io.BytesIO(b""))
+
+    monkeypatch.setattr(urllib.request, "urlopen", raise_404)
+    p_404 = Policy(respect_robots=True, requests_per_second=100.0)
+    p_404.before_navigation("https://example.com/anything")
+    assert p_404.audit.summary()["verdicts"] == {"allowed": 1}
+
+    def raise_503(req: urllib.request.Request, timeout: float = 5.0) -> Any:
+        raise urllib.error.HTTPError(req.full_url, 503, "Unavailable", Message(), io.BytesIO(b""))
+
+    monkeypatch.setattr(urllib.request, "urlopen", raise_503)
+    p_deny = Policy(respect_robots=True, robots_error_mode="deny")
+    with pytest.raises(RobotsUnavailable):
+        p_deny.before_navigation("https://example.com/")
+
+    p_allow = Policy(respect_robots=True, robots_error_mode="allow", requests_per_second=100.0)
+    p_allow.before_navigation("https://example.com/")
+    assert p_allow.audit.summary()["verdicts"] == {"allowed": 1}
+
+
+def test_policy_robots_cache_is_thread_safe(monkeypatch: pytest.MonkeyPatch) -> None:
+    fetch_count = 0
+    count_lock = threading.Lock()
+
+    def slow_urlopen(req: urllib.request.Request, timeout: float = 5.0) -> _FakeHTTPResponse:
+        nonlocal fetch_count
+        time.sleep(0.05)
+        with count_lock:
+            fetch_count += 1
+        return _FakeHTTPResponse(b"User-agent: *\nAllow: /\n")
+
+    monkeypatch.setattr(urllib.request, "urlopen", slow_urlopen)
+    policy = Policy(respect_robots=True, requests_per_second=100.0)
+    barrier = threading.Barrier(4)
+
+    def worker() -> None:
+        barrier.wait()
+        policy.before_navigation("https://concurrent.example.com/home")
+
+    threads = [threading.Thread(target=worker) for _ in range(4)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join()
+
+    assert fetch_count == 1
+    assert policy.audit.summary()["total_events"] == 4
+
+
+def test_policy_per_host_pacing(tmp_path: Path) -> None:
+    audit_file = tmp_path / "pacing.jsonl"
+    policy = Policy(
+        respect_robots=False,
+        requests_per_second=4.0,  # 0.25s interval per host
+        audit_path=audit_file,
+    )
+    start = time.monotonic()
+    policy.before_navigation("https://alpha.example.com/1")
+    # Different host proceeds without waiting on alpha's cooldown
+    policy.before_navigation("https://beta.example.com/1")
+    after_distinct = time.monotonic() - start
+    assert after_distinct < 0.2
+
+    # Second navigation to alpha must wait for alpha's 0.25s pacing slot
+    policy.before_navigation("https://alpha.example.com/2")
+    elapsed_same_host = time.monotonic() - start
+    assert elapsed_same_host >= 0.22
+    assert policy.audit.summary()["total_events"] == 3
+    assert audit_file.exists()
