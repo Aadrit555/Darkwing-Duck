@@ -80,3 +80,55 @@ class ServerFailure(DarkwingDuckError):
     ) -> None:
         super().__init__(message)
         self.status = status
+
+
+class BrowserLaunchError(DarkwingDuckError):
+    """Raised when Chromium cannot be located, launched, or discovered over CDP."""
+
+
+class ConnectionClosedError(DarkwingDuckError):
+    """Raised when a CDP WebSocket connection or target session closes unexpectedly."""
+
+
+class CDPError(DarkwingDuckError):
+    """Raised when Chromium returns a protocol-level JSON-RPC error response."""
+
+    def __init__(
+        self,
+        message: str,
+        *,
+        code: int = -1,
+        method: str = "",
+        data: str | None = None,
+    ) -> None:
+        super().__init__(message)
+        self.code = code
+        self.method = method
+        self.data = data
+
+
+class NavigationError(DarkwingDuckError):
+    """Raised when a page navigation fails at the browser or network transport layer."""
+
+    def __init__(
+        self,
+        message: str,
+        *,
+        url: str | None = None,
+        error_text: str | None = None,
+    ) -> None:
+        super().__init__(message)
+        self.url = url
+        self.error_text = error_text
+
+
+class DarkwingTimeoutError(DarkwingDuckError, TimeoutError):
+    """Raised when a CDP command, navigation, or element wait exceeds its timeout."""
+
+
+class SelectorError(DarkwingDuckError):
+    """Raised when a CSS selector is empty, invalid, or cannot be evaluated."""
+
+
+class ElementNotFoundError(DarkwingDuckError):
+    """Raised when an expected DOM element is missing or detached."""

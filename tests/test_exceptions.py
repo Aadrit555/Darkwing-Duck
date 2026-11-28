@@ -4,13 +4,20 @@ from __future__ import annotations
 
 from darkwing_duck.exceptions import (
     AccessDenied,
+    BrowserLaunchError,
+    CDPError,
     ChallengeEncountered,
+    ConnectionClosedError,
     DarkwingDuckError,
+    DarkwingTimeoutError,
+    ElementNotFoundError,
     HostNotAllowed,
+    NavigationError,
     PolicyViolation,
     RateLimited,
     RobotsDenied,
     RobotsUnavailable,
+    SelectorError,
     ServerFailure,
     UnsupportedScheme,
 )
@@ -49,3 +56,21 @@ def test_response_exception_metadata() -> None:
 
     server_err = ServerFailure("Bad gateway", status=502)
     assert server_err.status == 502
+
+    cdp_err = CDPError("No node", code=-32000, method="DOM.querySelector", data="missing")
+    assert isinstance(cdp_err, DarkwingDuckError)
+    assert cdp_err.code == -32000
+    assert cdp_err.method == "DOM.querySelector"
+    assert cdp_err.data == "missing"
+
+    nav_err = NavigationError("Aborted", url="https://example.com", error_text="net::ERR_ABORTED")
+    assert isinstance(nav_err, DarkwingDuckError)
+    assert nav_err.url == "https://example.com"
+    assert nav_err.error_text == "net::ERR_ABORTED"
+
+    timeout_err = DarkwingTimeoutError("Timed out")
+    assert isinstance(timeout_err, DarkwingDuckError)
+    assert isinstance(timeout_err, TimeoutError)
+
+    for cls in (BrowserLaunchError, ConnectionClosedError, SelectorError, ElementNotFoundError):
+        assert isinstance(cls("boom"), DarkwingDuckError)
