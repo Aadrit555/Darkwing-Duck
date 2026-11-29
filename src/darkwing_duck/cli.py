@@ -17,6 +17,7 @@ from .audit import summarize_audit_file
 from .browser.launcher import find_chromium_executable
 from .exceptions import BrowserLaunchError
 from .mcp_server import DarkwingMCPServer, run_stdio_server
+from .mcp_setup import CLIENT_NAMES, configure_mcp_clients
 
 
 def _build_parser() -> argparse.ArgumentParser:
@@ -86,6 +87,52 @@ def _build_parser() -> argparse.ArgumentParser:
         default=None,
         help="Optional default Chromium/Chrome executable path.",
     )
+    setup_parser = subparsers.add_parser(
+        "mcp-setup",
+        help="Print or write MCP server configs across IDEs and coding agents.",
+    )
+    setup_parser.add_argument(
+        "--client",
+        action="append",
+        choices=["all", *CLIENT_NAMES],
+        default=None,
+        help="Target IDE/agent client (repeatable; defaults to all).",
+    )
+    setup_parser.add_argument(
+        "--scope",
+        choices=["user", "project"],
+        default="user",
+        help="Configure user-global client files or current repository configs (default: user).",
+    )
+    setup_parser.add_argument(
+        "--command-mode",
+        choices=["auto", "exe", "uv"],
+        default=None,
+        help="How clients launch darkwing-duck mcp (defaults to uv for project, auto for user).",
+    )
+    setup_parser.add_argument(
+        "--allowed-host",
+        action="append",
+        default=None,
+        help="Lock allowed domain/host in generated MCP args (repeatable).",
+    )
+    setup_parser.add_argument(
+        "--apply",
+        action="store_true",
+        help="Write/update target config files on disk (without --apply, previews only).",
+    )
+    setup_parser.add_argument(
+        "--project-root",
+        type=Path,
+        default=None,
+        help="Repository root directory for --scope project.",
+    )
+    setup_parser.add_argument(
+        "--home",
+        type=Path,
+        default=None,
+        help="Override user home directory.",
+    )
     return parser
 
 
@@ -149,6 +196,33 @@ def main(argv: Sequence[str] | None = None) -> int:
             default_executable_path=args.executable_path,
         )
         asyncio.run(run_stdio_server(server))
+        return 0
+
+    if args.command == "mcp-setup":
+        results = configure_mcp_clients(
+            clients=args.client or ("all",),
+            scope=args.scope,
+            command_mode=args.command_mode,
+            allowed_hosts=args.allowed_host or (),
+            apply=args.apply,
+            project_root=args.project_root,
+            home=args.home,
+        )
+        print(
+            json.dumps(
+                [
+                    {
+                        "client": r.client,
+                        "path": str(r.path),
+                        "applied": r.applied,
+                        "format": r.format,
+                        "payload": r.payload,
+                    }
+                    for r in results
+                ],
+                indent=2,
+            )
+        )
         return 0
 
     return 1  # pragma: no cover
