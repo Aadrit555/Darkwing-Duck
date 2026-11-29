@@ -1,269 +1,744 @@
-"""Synchronous Playwright facade with policy enforcement and response diagnostics."""
+"""Public synchronous Chromium automation API powered by a background asyncio portal."""
 
 from __future__ import annotations
 
+import asyncio
 import contextlib
-from collections.abc import Callable
-from typing import Any
+import threading
+from collections.abc import Callable, Coroutine, Sequence
+from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
+from typing import Any, TypeVar
 
-from ._facade import (
-    NAVIGATION_ACTION_METHODS,
-    NAVIGATION_DIRECT_METHODS,
-    PageState,
-    PageStateRegistry,
-    call_route_abort,
-    is_navigation_request,
-    is_wrapped_type,
-    raise_for_verdict,
-    unwrap_call_args,
-)
-from .exceptions import DarkwingDuckError, PolicyViolation
+from .browser import AsyncBrowser, AsyncBrowserContext
+from .cdp.events import EventHandler
+from .cdp.transport import WebSocketTransport
+from .config import LaunchConfig
+from .dom import AsyncElementHandle, AsyncLocator
+from .exceptions import ConnectionClosedError, DarkwingDuckError
+from .input import AsyncKeyboard, AsyncMouse
+from .network import Response
+from .page import AsyncFrame, AsyncPage
 from .policy import Policy
 
-
-def _default_sync_manager_factory() -> Any:
-    try:
-        from playwright.sync_api import sync_playwright as pw_sync_playwright
-    except ImportError as exc:  # pragma: no cover - environment dependent
-        raise DarkwingDuckError(
-            "Playwright is required for darkwing_duck.sync_api. "
-            "Install it with: pip install 'darkwing-duck[playwright]'"
-        ) from exc
-    return pw_sync_playwright()
+_T = TypeVar("_T")
 
 
-def _safe_content_sync(owner: Any, state: PageState) -> str | None:
-    for target in (owner, state.raw_page):
-        if target is None:
-            continue
-        content_fn = getattr(target, "content", None)
-        if callable(content_fn):
-            try:
-                html = content_fn()
-            except Exception:
-                return None
-            return html if isinstance(html, str) else None
-    return None
+class _LoopPortal:
+    """Dedicated background event loop thread bridging synchronous calls to async CDP."""
 
+    def __init__(self) -> None:
+        self._loop = asyncio.new_event_loop()
+        self._ready = threading.Event()
+        self._closed = False
+        self._lock = threading.Lock()
+        self._callback_executor = ThreadPoolExecutor(
+            max_workers=1,
+            thread_name_prefix="darkwing-duck-cb",
+        )
+        self._thread = threading.Thread(
+            target=self._run_loop,
+            name="darkwing-duck-cdp-loop",
+            daemon=True,
+        )
+        self._thread.start()
+        self._ready.wait()
 
-def _install_page_guards(raw_page: Any, state: PageState) -> None:
-    if state.guards_installed:
-        return
-    state.guards_installed = True
-
-    def handle_route(route: Any) -> None:
-        request = getattr(route, "request", None)
-        if request is None or not is_navigation_request(request):
-            with contextlib.suppress(Exception):
-                route.continue_()
-            return
-
-        url = str(getattr(request, "url", ""))
+    def _run_loop(self) -> None:
+        asyncio.set_event_loop(self._loop)
+        self._ready.set()
         try:
-            state.policy.before_navigation(url)
-        except PolicyViolation as exc:
-            state.record_blocked(exc)
-            with contextlib.suppress(Exception):
-                call_route_abort(route)
-            return
+            self._loop.run_forever()
+        finally:
+            pending = asyncio.all_tasks(self._loop)
+            for task in pending:
+                task.cancel()
+            if pending:
+                with contextlib.suppress(Exception):
+                    self._loop.run_until_complete(
+                        asyncio.gather(*pending, return_exceptions=True)
+                    )
+            self._loop.close()
 
+    def run(self, coro: Coroutine[Any, Any, _T]) -> _T:
+        if threading.get_ident() == self._thread.ident:
+            coro.close()
+            raise DarkwingDuckError(
+                "Cannot execute blocking synchronous Darkwing-Duck calls from inside "
+                "the background CDP event loop thread"
+            )
+        with self._lock:
+            if self._closed or not self._loop.is_running():
+                coro.close()
+                raise ConnectionClosedError("Browser event loop is closed")
+            future = asyncio.run_coroutine_threadsafe(coro, self._loop)
+        return future.result()
+
+    def dispatch_callback(self, handler: Callable[[Any], Any], payload: Any) -> None:
+        with self._lock:
+            if self._closed:
+                return
+            self._callback_executor.submit(self._invoke_safe, handler, payload)
+
+    @staticmethod
+    def _invoke_safe(handler: Callable[[Any], Any], payload: Any) -> None:
         with contextlib.suppress(Exception):
-            route.continue_()
+            handler(payload)
 
-    def handle_response(response: Any) -> None:
-        req = getattr(response, "request", None)
-        if req is not None and not is_navigation_request(req):
-            return
-        state.observe_response(response)
-
-    on_fn = getattr(raw_page, "on", None)
-    if callable(on_fn):
-        on_fn("response", handle_response)
-
-    route_fn = getattr(raw_page, "route", None)
-    if callable(route_fn):
-        route_fn("**/*", handle_route)
+    def close(self) -> None:
+        with self._lock:
+            if self._closed:
+                return
+            self._closed = True
+        if self._loop.is_running():
+            self._loop.call_soon_threadsafe(self._loop.stop)
+        if threading.get_ident() != self._thread.ident:
+            self._thread.join(timeout=3.0)
+        self._callback_executor.shutdown(wait=False, cancel_futures=True)
 
 
-def _install_context_guards(raw_context: Any, registry: PageStateRegistry) -> None:
-    if not registry.mark_context_hooked(raw_context):
-        return
+class _SyncWrapper:
+    def __init__(self, portal: _LoopPortal) -> None:
+        self._portal = portal
+        self._handler_map: dict[tuple[str, EventHandler], EventHandler] = {}
 
-    pages = getattr(raw_context, "pages", None)
-    if isinstance(pages, (list, tuple)):
-        for page in pages:
-            if type(page).__name__ == "Page":
-                _install_page_guards(page, registry.get_or_create(page))
-
-    on_fn = getattr(raw_context, "on", None)
-    if callable(on_fn):
-        def handle_new_page(page: Any) -> None:
-            if type(page).__name__ == "Page":
-                _install_page_guards(page, registry.get_or_create(page))
-
-        on_fn("page", handle_new_page)
-
-
-def _wrap_sync(
-    value: Any,
-    registry: PageStateRegistry,
-    *,
-    parent_state: PageState | None = None,
-) -> Any:
-    if isinstance(value, _SyncProxy):
-        return value
-    if isinstance(value, list):
-        return [_wrap_sync(item, registry, parent_state=parent_state) for item in value]
-    if isinstance(value, tuple):
-        return tuple(_wrap_sync(item, registry, parent_state=parent_state) for item in value)
-    if not is_wrapped_type(value):
-        return value
-
-    state = registry.resolve_for_object(value, parent_state)
-    type_name = type(value).__name__
-    if type_name == "Page" and state is not None:
-        _install_page_guards(value, state)
-    elif type_name == "BrowserContext":
-        _install_context_guards(value, registry)
-    return _SyncProxy(value, registry, page_state=state)
-
-
-class _SyncProxy:
-    """Transparent proxy forwarding calls to synchronous Playwright objects."""
-
-    def __init__(
+    def _wrap_handler(
         self,
-        raw: Any,
-        registry: PageStateRegistry,
-        *,
-        page_state: PageState | None = None,
-    ) -> None:
-        self._raw = raw
-        self._registry = registry
-        self._page_state = page_state
+        event: str,
+        handler: EventHandler,
+        transform: Callable[[Any], Any] | None = None,
+    ) -> EventHandler:
+        def wrapped(payload: Any) -> None:
+            converted = transform(payload) if transform is not None else payload
+            self._portal.dispatch_callback(handler, converted)
 
-    def __repr__(self) -> str:
-        return f"<DarkwingSyncProxy wrapping {self._raw!r}>"
-
-    def __getattr__(self, name: str) -> Any:
-        attr = getattr(self._raw, name)
-        if not callable(attr):
-            return _wrap_sync(attr, self._registry, parent_state=self._page_state)
-
-        state = self._page_state
-        if state is not None and name in NAVIGATION_DIRECT_METHODS:
-            return self._wrap_direct_navigation(attr, state)
-        if state is not None and name in NAVIGATION_ACTION_METHODS:
-            return self._wrap_action_navigation(attr, state)
-
-        def forwarded(*args: Any, **kwargs: Any) -> Any:
-            clean_args, clean_kwargs = unwrap_call_args(args, kwargs)
-            result = attr(*clean_args, **clean_kwargs)
-            return _wrap_sync(result, self._registry, parent_state=self._page_state)
-
-        return forwarded
-
-    def _wrap_direct_navigation(
-        self, attr: Callable[..., Any], state: PageState
-    ) -> Callable[..., Any]:
-        def wrapped(*args: Any, **kwargs: Any) -> Any:
-            state.clear_turn_state()
-            clean_args, clean_kwargs = unwrap_call_args(args, kwargs)
-            try:
-                result = attr(*clean_args, **clean_kwargs)
-            except Exception as exc:
-                blocked = state.pop_blocked()
-                if blocked is not None:
-                    raise blocked from exc
-                raise
-
-            blocked = state.pop_blocked()
-            if blocked is not None:
-                raise blocked
-
-            verdict = state.observe_response(result)
-            if verdict is None:
-                verdict = state.get_last_verdict()
-
-            url = getattr(result, "url", None) or getattr(self._raw, "url", "")
-            status = verdict.status if verdict is not None else None
-            if verdict is None or verdict.kind != "challenge":
-                html = _safe_content_sync(self._raw, state)
-                state.inspect_challenge_markup(html, url=str(url), status=status)
-
-            if verdict is not None:
-                raise_for_verdict(verdict)
-            return _wrap_sync(result, self._registry, parent_state=state)
-
+        self._handler_map[(event, handler)] = wrapped
         return wrapped
 
-    def _wrap_action_navigation(
-        self, attr: Callable[..., Any], state: PageState
-    ) -> Callable[..., Any]:
-        def wrapped(*args: Any, **kwargs: Any) -> Any:
-            state.clear_turn_state()
-            clean_args, clean_kwargs = unwrap_call_args(args, kwargs)
-            try:
-                result = attr(*clean_args, **clean_kwargs)
-            except Exception as exc:
-                blocked = state.pop_blocked()
-                if blocked is not None:
-                    raise blocked from exc
-                raise
-
-            blocked = state.pop_blocked()
-            if blocked is not None:
-                raise blocked
-
-            verdict = state.get_last_verdict()
-            if verdict is not None:
-                if verdict.kind != "challenge":
-                    owner = state.raw_page or self._raw
-                    url = getattr(owner, "url", "")
-                    html = _safe_content_sync(owner, state)
-                    state.inspect_challenge_markup(html, url=str(url), status=verdict.status)
-                raise_for_verdict(verdict)
-
-            return _wrap_sync(result, self._registry, parent_state=state)
-
-        return wrapped
+    def _pop_handler(self, event: str, handler: EventHandler) -> EventHandler:
+        return self._handler_map.pop((event, handler), handler)
 
 
-class _SyncManager:
-    """Context manager and .start() entry point wrapping Playwright sync_playwright."""
+class Mouse(_SyncWrapper):
+    """Synchronous CDP mouse input wrapper."""
 
-    def __init__(
+    def __init__(self, async_mouse: AsyncMouse, portal: _LoopPortal) -> None:
+        super().__init__(portal)
+        self._async = async_mouse
+
+    @property
+    def position(self) -> tuple[float, float]:
+        return self._async.position
+
+    def move(self, x: float, y: float, *, steps: int = 1) -> None:
+        self._portal.run(self._async.move(x, y, steps=steps))
+
+    def down(self, *, button: str = "left", click_count: int = 1) -> None:
+        self._portal.run(self._async.down(button=button, click_count=click_count))
+
+    def up(self, *, button: str = "left", click_count: int = 1) -> None:
+        self._portal.run(self._async.up(button=button, click_count=click_count))
+
+    def click(
         self,
-        policy: Policy,
+        x: float,
+        y: float,
         *,
-        manager_factory: Callable[[], Any] | None = None,
+        button: str = "left",
+        click_count: int = 1,
+        delay_ms: float = 0.0,
     ) -> None:
-        self.policy = policy
-        self._registry = PageStateRegistry(policy)
-        self._manager = (
-            manager_factory() if manager_factory is not None else _default_sync_manager_factory()
+        self._portal.run(
+            self._async.click(
+                x, y, button=button, click_count=click_count, delay_ms=delay_ms
+            )
         )
 
-    def __enter__(self) -> _SyncProxy:
-        raw_pw = self._manager.__enter__()
-        return _wrap_sync(raw_pw, self._registry)  # type: ignore[no-any-return]
+    def dblclick(
+        self,
+        x: float,
+        y: float,
+        *,
+        button: str = "left",
+        delay_ms: float = 0.0,
+    ) -> None:
+        self._portal.run(self._async.dblclick(x, y, button=button, delay_ms=delay_ms))
 
-    def __exit__(self, exc_type: Any, exc_val: Any, exc_tb: Any) -> Any:
-        return self._manager.__exit__(exc_type, exc_val, exc_tb)
-
-    def start(self) -> _SyncProxy:
-        raw_pw = self._manager.start()
-        return _wrap_sync(raw_pw, self._registry)  # type: ignore[no-any-return]
-
-    def stop(self) -> Any:
-        return self._manager.stop()
+    def wheel(self, delta_x: float = 0.0, delta_y: float = 0.0) -> None:
+        self._portal.run(self._async.wheel(delta_x=delta_x, delta_y=delta_y))
 
 
-def sync_playwright(
-    policy: Policy | None = None,
-    *,
-    _manager_factory: Callable[[], Any] | None = None,
-) -> _SyncManager:
-    """Return a policy-enforcing synchronous Playwright context manager."""
-    resolved_policy = policy if policy is not None else Policy()
-    return _SyncManager(resolved_policy, manager_factory=_manager_factory)
+class Keyboard(_SyncWrapper):
+    """Synchronous CDP keyboard input wrapper."""
+
+    def __init__(self, async_keyboard: AsyncKeyboard, portal: _LoopPortal) -> None:
+        super().__init__(portal)
+        self._async = async_keyboard
+
+    def down(self, key: str) -> None:
+        self._portal.run(self._async.down(key))
+
+    def up(self, key: str) -> None:
+        self._portal.run(self._async.up(key))
+
+    def press(self, key: str, *, delay_ms: float = 0.0) -> None:
+        self._portal.run(self._async.press(key, delay_ms=delay_ms))
+
+    def type_text(self, text: str, *, delay_ms: float = 0.0) -> None:
+        self._portal.run(self._async.type_text(text, delay_ms=delay_ms))
+
+
+class ElementHandle(_SyncWrapper):
+    """Synchronous wrapper around AsyncElementHandle."""
+
+    def __init__(self, async_handle: AsyncElementHandle, portal: _LoopPortal) -> None:
+        super().__init__(portal)
+        self._async = async_handle
+
+    def text_content(self) -> str | None:
+        return self._portal.run(self._async.text_content())
+
+    def inner_text(self) -> str:
+        return self._portal.run(self._async.inner_text())
+
+    def inner_html(self) -> str:
+        return self._portal.run(self._async.inner_html())
+
+    def get_attribute(self, name: str) -> str | None:
+        return self._portal.run(self._async.get_attribute(name))
+
+    def input_value(self) -> str:
+        return self._portal.run(self._async.input_value())
+
+    def is_visible(self) -> bool:
+        return self._portal.run(self._async.is_visible())
+
+    def is_enabled(self) -> bool:
+        return self._portal.run(self._async.is_enabled())
+
+    def is_checked(self) -> bool:
+        return self._portal.run(self._async.is_checked())
+
+    def bounding_box(self) -> dict[str, float] | None:
+        return self._portal.run(self._async.bounding_box())
+
+    def scroll_into_view(self) -> None:
+        self._portal.run(self._async.scroll_into_view())
+
+    def focus(self) -> None:
+        self._portal.run(self._async.focus())
+
+    def clear(self) -> None:
+        self._portal.run(self._async.clear())
+
+    def fill(self, value: str) -> None:
+        self._portal.run(self._async.fill(value))
+
+    def select_option(self, value: str | Sequence[str]) -> list[str]:
+        return self._portal.run(self._async.select_option(value))
+
+    def click(self, *, button: str = "left", delay_ms: float = 0.0) -> None:
+        self._portal.run(self._async.click(button=button, delay_ms=delay_ms))
+
+    def dblclick(self, *, button: str = "left", delay_ms: float = 0.0) -> None:
+        self._portal.run(self._async.dblclick(button=button, delay_ms=delay_ms))
+
+    def hover(self) -> None:
+        self._portal.run(self._async.hover())
+
+    def type_text(self, text: str, *, delay_ms: float = 0.0) -> None:
+        self._portal.run(self._async.type_text(text, delay_ms=delay_ms))
+
+    def press(self, key: str, *, delay_ms: float = 0.0) -> None:
+        self._portal.run(self._async.press(key, delay_ms=delay_ms))
+
+    def dispose(self) -> None:
+        self._portal.run(self._async.dispose())
+
+
+class Locator(_SyncWrapper):
+    """Synchronous lazy CSS locator wrapper."""
+
+    def __init__(self, async_locator: AsyncLocator, portal: _LoopPortal) -> None:
+        super().__init__(portal)
+        self._async = async_locator
+
+    @property
+    def selector(self) -> str:
+        return self._async.selector
+
+    @property
+    def first(self) -> Locator:
+        return Locator(self._async.first, self._portal)
+
+    @property
+    def last(self) -> Locator:
+        return Locator(self._async.last, self._portal)
+
+    def nth(self, index: int) -> Locator:
+        return Locator(self._async.nth(index), self._portal)
+
+    def count(self) -> int:
+        return self._portal.run(self._async.count())
+
+    def element_handles(self) -> list[ElementHandle]:
+        handles = self._portal.run(self._async.element_handles())
+        return [ElementHandle(h, self._portal) for h in handles]
+
+    def wait_for(self, *, state: str = "visible", timeout: float | None = None) -> None:
+        self._portal.run(self._async.wait_for(state=state, timeout=timeout))
+
+    def text_content(self, *, timeout: float | None = None) -> str | None:
+        return self._portal.run(self._async.text_content(timeout=timeout))
+
+    def inner_text(self, *, timeout: float | None = None) -> str:
+        return self._portal.run(self._async.inner_text(timeout=timeout))
+
+    def inner_html(self, *, timeout: float | None = None) -> str:
+        return self._portal.run(self._async.inner_html(timeout=timeout))
+
+    def get_attribute(self, name: str, *, timeout: float | None = None) -> str | None:
+        return self._portal.run(self._async.get_attribute(name, timeout=timeout))
+
+    def input_value(self, *, timeout: float | None = None) -> str:
+        return self._portal.run(self._async.input_value(timeout=timeout))
+
+    def is_visible(self) -> bool:
+        return self._portal.run(self._async.is_visible())
+
+    def is_enabled(self, *, timeout: float | None = None) -> bool:
+        return self._portal.run(self._async.is_enabled(timeout=timeout))
+
+    def is_disabled(self, *, timeout: float | None = None) -> bool:
+        return self._portal.run(self._async.is_disabled(timeout=timeout))
+
+    def is_checked(self, *, timeout: float | None = None) -> bool:
+        return self._portal.run(self._async.is_checked(timeout=timeout))
+
+    def bounding_box(self, *, timeout: float | None = None) -> dict[str, float] | None:
+        return self._portal.run(self._async.bounding_box(timeout=timeout))
+
+    def scroll_into_view(self, *, timeout: float | None = None) -> None:
+        self._portal.run(self._async.scroll_into_view(timeout=timeout))
+
+    def fill(self, value: str, *, timeout: float | None = None) -> None:
+        self._portal.run(self._async.fill(value, timeout=timeout))
+
+    def clear(self, *, timeout: float | None = None) -> None:
+        self._portal.run(self._async.clear(timeout=timeout))
+
+    def select_option(
+        self, value: str | Sequence[str], *, timeout: float | None = None
+    ) -> list[str]:
+        return self._portal.run(self._async.select_option(value, timeout=timeout))
+
+    def click(
+        self,
+        *,
+        button: str = "left",
+        delay_ms: float = 0.0,
+        timeout: float | None = None,
+    ) -> None:
+        self._portal.run(
+            self._async.click(button=button, delay_ms=delay_ms, timeout=timeout)
+        )
+
+    def dblclick(
+        self,
+        *,
+        button: str = "left",
+        delay_ms: float = 0.0,
+        timeout: float | None = None,
+    ) -> None:
+        self._portal.run(
+            self._async.dblclick(button=button, delay_ms=delay_ms, timeout=timeout)
+        )
+
+    def hover(self, *, timeout: float | None = None) -> None:
+        self._portal.run(self._async.hover(timeout=timeout))
+
+    def type_text(
+        self,
+        text: str,
+        *,
+        delay_ms: float = 0.0,
+        timeout: float | None = None,
+    ) -> None:
+        self._portal.run(
+            self._async.type_text(text, delay_ms=delay_ms, timeout=timeout)
+        )
+
+    def press(
+        self,
+        key: str,
+        *,
+        delay_ms: float = 0.0,
+        timeout: float | None = None,
+    ) -> None:
+        self._portal.run(self._async.press(key, delay_ms=delay_ms, timeout=timeout))
+
+    def check(self, *, timeout: float | None = None) -> None:
+        self._portal.run(self._async.check(timeout=timeout))
+
+    def uncheck(self, *, timeout: float | None = None) -> None:
+        self._portal.run(self._async.uncheck(timeout=timeout))
+
+
+class Frame(_SyncWrapper):
+    """Synchronous wrapper around AsyncFrame."""
+
+    def __init__(self, async_frame: AsyncFrame, portal: _LoopPortal) -> None:
+        super().__init__(portal)
+        self._async = async_frame
+
+    @property
+    def frame_id(self) -> str:
+        return self._async.frame_id
+
+    @property
+    def url(self) -> str:
+        return self._async.url
+
+    @property
+    def name(self) -> str:
+        return self._async.name
+
+    @property
+    def is_detached(self) -> bool:
+        return self._async.is_detached
+
+    def evaluate(self, expression: str) -> Any:
+        return self._portal.run(self._async.evaluate(expression))
+
+    def title(self) -> str:
+        return self._portal.run(self._async.title())
+
+    def content(self) -> str:
+        return self._portal.run(self._async.content())
+
+    def locator(self, selector: str) -> Locator:
+        return Locator(self._async.locator(selector), self._portal)
+
+    def query_selector(self, selector: str) -> ElementHandle | None:
+        handle = self._portal.run(self._async.query_selector(selector))
+        return ElementHandle(handle, self._portal) if handle is not None else None
+
+    def query_selector_all(self, selector: str) -> list[ElementHandle]:
+        handles = self._portal.run(self._async.query_selector_all(selector))
+        return [ElementHandle(h, self._portal) for h in handles]
+
+    def goto(
+        self,
+        url: str,
+        *,
+        wait_until: str = "load",
+        timeout: float | None = None,
+    ) -> Response | None:
+        return self._portal.run(
+            self._async.goto(url, wait_until=wait_until, timeout=timeout)
+        )
+
+
+class Page(_SyncWrapper):
+    """Synchronous browser page/tab API backed by native CDP."""
+
+    def __init__(self, async_page: AsyncPage, portal: _LoopPortal) -> None:
+        super().__init__(portal)
+        self._async = async_page
+        self.mouse = Mouse(async_page.mouse, portal)
+        self.keyboard = Keyboard(async_page.keyboard, portal)
+
+    @property
+    def target_id(self) -> str:
+        return self._async.target_id
+
+    @property
+    def url(self) -> str:
+        return self._async.url
+
+    @property
+    def policy(self) -> Policy:
+        return self._async.policy
+
+    @property
+    def main_frame(self) -> Frame:
+        return Frame(self._async.main_frame, self._portal)
+
+    @property
+    def frames(self) -> list[Frame]:
+        return [Frame(f, self._portal) for f in self._async.frames]
+
+    def is_closed(self) -> bool:
+        return self._async.is_closed()
+
+    def on(self, event: str, handler: EventHandler) -> EventHandler:
+        self._async.on(event, self._wrap_handler(event, handler))
+        return handler
+
+    def once(self, event: str, handler: EventHandler) -> EventHandler:
+        self._async.once(event, self._wrap_handler(event, handler))
+        return handler
+
+    def off(self, event: str, handler: EventHandler) -> None:
+        self._async.off(event, self._pop_handler(event, handler))
+
+    def wait_for_event(
+        self,
+        event: str,
+        *,
+        predicate: Callable[[Any], bool] | None = None,
+        timeout: float | None = None,
+    ) -> Any:
+        return self._portal.run(
+            self._async.wait_for_event(event, predicate=predicate, timeout=timeout)
+        )
+
+    def goto(
+        self,
+        url: str,
+        *,
+        wait_until: str = "load",
+        timeout: float | None = None,
+    ) -> Response | None:
+        return self._portal.run(
+            self._async.goto(url, wait_until=wait_until, timeout=timeout)
+        )
+
+    def reload(
+        self,
+        *,
+        wait_until: str = "load",
+        timeout: float | None = None,
+    ) -> Response | None:
+        return self._portal.run(self._async.reload(wait_until=wait_until, timeout=timeout))
+
+    def go_back(
+        self,
+        *,
+        wait_until: str = "load",
+        timeout: float | None = None,
+    ) -> Response | None:
+        return self._portal.run(
+            self._async.go_back(wait_until=wait_until, timeout=timeout)
+        )
+
+    def go_forward(
+        self,
+        *,
+        wait_until: str = "load",
+        timeout: float | None = None,
+    ) -> Response | None:
+        return self._portal.run(
+            self._async.go_forward(wait_until=wait_until, timeout=timeout)
+        )
+
+    def title(self) -> str:
+        return self._portal.run(self._async.title())
+
+    def content(self) -> str:
+        return self._portal.run(self._async.content())
+
+    def evaluate(self, expression: str) -> Any:
+        return self._portal.run(self._async.evaluate(expression))
+
+    def locator(self, selector: str) -> Locator:
+        return Locator(self._async.locator(selector), self._portal)
+
+    def query_selector(self, selector: str) -> ElementHandle | None:
+        handle = self._portal.run(self._async.query_selector(selector))
+        return ElementHandle(handle, self._portal) if handle is not None else None
+
+    def query_selector_all(self, selector: str) -> list[ElementHandle]:
+        handles = self._portal.run(self._async.query_selector_all(selector))
+        return [ElementHandle(h, self._portal) for h in handles]
+
+    def wait_for_selector(
+        self,
+        selector: str,
+        *,
+        state: str = "visible",
+        timeout: float | None = None,
+    ) -> None:
+        self._portal.run(
+            self._async.wait_for_selector(selector, state=state, timeout=timeout)
+        )
+
+    def wait_for_load_state(
+        self,
+        state: str = "load",
+        *,
+        timeout: float | None = None,
+    ) -> None:
+        self._portal.run(self._async.wait_for_load_state(state=state, timeout=timeout))
+
+    def wait_for_timeout(self, timeout_ms: float) -> None:
+        self._portal.run(self._async.wait_for_timeout(timeout_ms))
+
+    def set_viewport_size(self, width: int, height: int) -> None:
+        self._portal.run(self._async.set_viewport_size(width, height))
+
+    def bring_to_front(self) -> None:
+        self._portal.run(self._async.bring_to_front())
+
+    def close(self) -> None:
+        self._portal.run(self._async.close())
+
+
+class BrowserContext(_SyncWrapper):
+    """Synchronous isolated BrowserContext wrapper."""
+
+    def __init__(self, async_context: AsyncBrowserContext, portal: _LoopPortal) -> None:
+        super().__init__(portal)
+        self._async = async_context
+
+    @property
+    def context_id(self) -> str | None:
+        return self._async.context_id
+
+    @property
+    def pages(self) -> list[Page]:
+        return [Page(p, self._portal) for p in self._async.pages]
+
+    @property
+    def is_closed(self) -> bool:
+        return self._async.is_closed
+
+    def on(self, event: str, handler: EventHandler) -> EventHandler:
+        transform = (
+            (lambda p: Page(p, self._portal) if isinstance(p, AsyncPage) else p)
+            if event == "page"
+            else None
+        )
+        self._async.on(event, self._wrap_handler(event, handler, transform=transform))
+        return handler
+
+    def off(self, event: str, handler: EventHandler) -> None:
+        self._async.off(event, self._pop_handler(event, handler))
+
+    def new_page(self, url: str = "about:blank") -> Page:
+        async_page = self._portal.run(self._async.new_page(url=url))
+        return Page(async_page, self._portal)
+
+    def close(self) -> None:
+        self._portal.run(self._async.close())
+
+    def __enter__(self) -> BrowserContext:
+        return self
+
+    def __exit__(self, *args: object) -> None:
+        self.close()
+
+
+class Browser(_SyncWrapper):
+    """Synchronous top-level Chromium browser API without asyncio boilerplate."""
+
+    def __init__(self, async_browser: AsyncBrowser, portal: _LoopPortal) -> None:
+        super().__init__(portal)
+        self._async = async_browser
+
+    @classmethod
+    def launch(
+        cls,
+        *,
+        policy: Policy | None = None,
+        headless: bool = True,
+        executable_path: str | Path | None = None,
+        user_data_dir: str | Path | None = None,
+        args: Sequence[str] = (),
+        slow_mo_ms: float = 0.0,
+        config: LaunchConfig | None = None,
+    ) -> Browser:
+        """Launch a managed Chromium browser and connect over native CDP."""
+        portal = _LoopPortal()
+        try:
+            async_browser = portal.run(
+                AsyncBrowser.launch(
+                    policy=policy,
+                    headless=headless,
+                    executable_path=executable_path,
+                    user_data_dir=user_data_dir,
+                    args=args,
+                    slow_mo_ms=slow_mo_ms,
+                    config=config,
+                )
+            )
+            return cls(async_browser, portal)
+        except Exception:
+            portal.close()
+            raise
+
+    @classmethod
+    def connect(
+        cls,
+        endpoint_url: str,
+        *,
+        policy: Policy | None = None,
+        config: LaunchConfig | None = None,
+        transport: WebSocketTransport | None = None,
+    ) -> Browser:
+        """Connect to an existing Chromium CDP WebSocket or HTTP discovery endpoint."""
+        portal = _LoopPortal()
+        try:
+            async_browser = portal.run(
+                AsyncBrowser.connect(
+                    endpoint_url,
+                    policy=policy,
+                    config=config,
+                    transport=transport,
+                )
+            )
+            return cls(async_browser, portal)
+        except Exception:
+            portal.close()
+            raise
+
+    @property
+    def policy(self) -> Policy:
+        return self._async.policy
+
+    @property
+    def config(self) -> LaunchConfig:
+        return self._async.config
+
+    @property
+    def contexts(self) -> list[BrowserContext]:
+        return [BrowserContext(c, self._portal) for c in self._async.contexts]
+
+    @property
+    def pages(self) -> list[Page]:
+        return [Page(p, self._portal) for p in self._async.pages]
+
+    def is_connected(self) -> bool:
+        return self._async.is_connected()
+
+    def version(self) -> dict[str, Any]:
+        return self._portal.run(self._async.version())
+
+    def new_context(self) -> BrowserContext:
+        ctx = self._portal.run(self._async.new_context())
+        return BrowserContext(ctx, self._portal)
+
+    def new_page(self, url: str = "about:blank") -> Page:
+        page = self._portal.run(self._async.new_page(url=url))
+        return Page(page, self._portal)
+
+    def on(self, event: str, handler: EventHandler) -> EventHandler:
+        self._async.on(event, self._wrap_handler(event, handler))
+        return handler
+
+    def off(self, event: str, handler: EventHandler) -> None:
+        self._async.off(event, self._pop_handler(event, handler))
+
+    def close(self) -> None:
+        try:
+            self._portal.run(self._async.close())
+        except ConnectionClosedError:
+            pass
+        finally:
+            self._portal.close()
+
+    def __enter__(self) -> Browser:
+        return self
+
+    def __exit__(self, *args: object) -> None:
+        self.close()
