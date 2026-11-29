@@ -15,7 +15,7 @@ Deterministic, diagnosable, and built from scratch on the Chrome DevTools Protoc
 
 [![Python 3.10+](https://img.shields.io/badge/python-%3E%3D3.10-blue?logo=python&logoColor=white)](https://www.python.org/)&nbsp;&nbsp;&nbsp;&nbsp;
 [![Transport: Native CDP](https://img.shields.io/badge/protocol-Native%20CDP-4285F4?logo=googlechrome&logoColor=white)](https://chromedevtools.github.io/devtools-protocol/)&nbsp;&nbsp;&nbsp;&nbsp;
-[![Tests: 60 passing](https://img.shields.io/badge/tests-60%20passing-brightgreen)](./tests)&nbsp;&nbsp;&nbsp;&nbsp;
+[![Tests: 62 passing](https://img.shields.io/badge/tests-62%20passing-brightgreen)](./tests)&nbsp;&nbsp;&nbsp;&nbsp;
 [![Architecture: explain.md](https://img.shields.io/badge/docs-explain.md-blue)](./explain.md)&nbsp;&nbsp;&nbsp;&nbsp;
 [![License: MIT](https://img.shields.io/badge/license-MIT-green)](./LICENSE)
 
@@ -37,7 +37,7 @@ Deterministic, diagnosable, and built from scratch on the Chrome DevTools Protoc
 - **Multiplexed native CDP transport:** Connects over `websockets` (`WebsocketsAsyncTransport`), correlates concurrent commands by request ID, routes flat target `sessionId`s (`Target.attachToTarget`), enforces command timeouts, and fails pending calls cleanly on disconnect.
 - **Policy gate before the wire:** Intercepts `Document` requests at `Fetch.requestPaused` to validate schemes, host allowlists (`example.com`, `*.example.com`), cached `robots.txt` rules, and per-host navigation pacing (`requests_per_second`), while `Network.enable` records redirects, timings, and failures.
 - **Stand down on blocks:** Maps Cloudflare `cf-mitigated: challenge` headers, challenge markup markers, HTTP `429` (`Retry-After`), `401`/`403`, and `5xx` errors into typed `DarkwingDuckError` exceptions instead of retrying blindly.
-- **Real DOM, physical input, MCP & audit CLI:** Supports CSS locators, form controls, `Mouse`/`Keyboard` CDP input events, isolated `BrowserContext`s, a stdio MCP server (`darkwing-duck mcp`) with [OpenCode](./opencode.json) integration, privacy-preserving JSON Lines logs, and `darkwing-duck report` / `doctor` diagnostics.
+- **Real DOM, physical input, universal MCP & audit CLI:** Supports CSS locators, form controls, `Mouse`/`Keyboard` CDP input events, isolated `BrowserContext`s, a stdio MCP server (`darkwing-duck mcp`) with project configs and `mcp-setup` installer for Antigravity, Codex, OpenCode, Claude Code, Cursor, VS Code, and Windsurf, privacy-preserving JSON Lines logs, and `darkwing-duck report` / `doctor` diagnostics.
 
 > [!NOTE]
 > `Fetch.enable` intercepts `resourceType="Document"` navigation requests (top-level
@@ -159,7 +159,7 @@ with Browser.launch(policy=Policy(respect_robots=False)) as browser:
     ctx.close()
 ```
 
-### CLI Diagnostics & OpenCode MCP Server
+### CLI Diagnostics & Universal IDE / Agent MCP Setup
 
 ```sh
 # Check Python, websockets, and local Chrome/Chromium discovery
@@ -170,13 +170,19 @@ darkwing-duck report artifacts/darkwing-duck.jsonl
 
 # Run the policy-enforcing stdio MCP server directly (optionally locked to allowlisted hosts)
 darkwing-duck mcp --allowed-host example.com --audit-path artifacts/darkwing-duck.jsonl
+
+# Preview or install user-global MCP configs for Antigravity, Codex, OpenCode, Claude, Cursor, VS Code, Windsurf
+darkwing-duck mcp-setup --scope user
+darkwing-duck mcp-setup --scope user --apply
 ```
 
-This repository includes [`opencode.json`](./opencode.json) registering `"darkwing-duck"` as a local stdio MCP server via `uv run --no-sync darkwing-duck mcp`. From the repository root:
+This repository includes project-level MCP configurations out of the box: [`opencode.json`](./opencode.json) (OpenCode), [`.mcp.json`](./.mcp.json) (Claude Code / portable MCP), [`.vscode/mcp.json`](./.vscode/mcp.json) (VS Code), [`.cursor/mcp.json`](./.cursor/mcp.json) (Cursor), and [`.codex/config.toml`](./.codex/config.toml) (Codex CLI). Install globally with `uv tool install --editable .` (or run `darkwing-duck mcp-setup --scope user --apply`) so Antigravity, Codex, OpenCode, VS Code, Cursor, Claude Code, and Windsurf can invoke `darkwing-duck mcp` from any workspace:
 
 ```sh
+uv tool install --editable .
+darkwing-duck mcp-setup --scope user --apply
 opencode mcp list
-opencode
+codex mcp list
 ```
 
 Available MCP tools (`15` total): `darkwing_doctor`, `browser_launch`, `browser_status`, `browser_close`, `page_new`, `page_navigate`, `page_history`, `page_state`, `dom_query`, `dom_click`, `dom_fill`, `dom_select`, `input_press`, `input_scroll`, and `audit_summary`. Pass `--allowed-host` (repeatable) or set `DARKWING_ALLOWED_HOSTS` when invoking `darkwing-duck mcp` to lock host allowlists server-side regardless of client `browser_launch` arguments.
@@ -251,7 +257,7 @@ mypy src examples/sync_example.py examples/async_example.py
 python -m build
 ```
 
-- **Unit tests ([`tests/unit/`](./tests/unit), 58 tests):** Mock-transport and pure-Python tests covering CDP framing, session multiplexing, timeouts, disconnects, Chromium discovery, `LaunchConfig`, `NetworkMonitor`, DOM/locators, mouse/keyboard input, navigation lifecycle, policy engine, audit log, CLI, and stdio MCP server.
+- **Unit tests ([`tests/unit/`](./tests/unit), 60 tests):** Mock-transport and pure-Python tests covering CDP framing, session multiplexing, timeouts, disconnects, Chromium discovery, `LaunchConfig`, `NetworkMonitor`, DOM/locators, mouse/keyboard input, navigation lifecycle, policy engine, audit log, CLI, stdio MCP server, and `mcp-setup`.
 - **Integration tests ([`tests/integration/`](./tests/integration), 2 end-to-end tests):** Launch real headless Chrome against a local `ThreadingHTTPServer` ([`tests/fixtures/http_server.py`](./tests/fixtures/http_server.py)) verifying sync and async navigation, redirects, BFCache `go_back()`/`go_forward()`, DOM selection, form controls, physical mouse/keyboard input, context isolation, policy exceptions, temp/persistent profile cleanup, and CLI reporting.
 
 ## 📄 License & Feedback

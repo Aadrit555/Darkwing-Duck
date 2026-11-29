@@ -4,7 +4,7 @@
 **Status:** Alpha (Native CDP)  
 **Distribution:** `darkwing-duck`  
 **Python package:** `darkwing_duck` (`src/darkwing_duck/`)  
-**CLI command:** `darkwing-duck` (`report`, `doctor`, `mcp`)  
+**CLI command:** `darkwing-duck` (`report`, `doctor`, `mcp`, `mcp-setup`)  
 **Runtime dependencies:** `websockets>=13,<18`, `certifi>=2024.0` (plus Python 3.10+ standard library)  
 **License:** MIT
 
@@ -36,6 +36,10 @@ Darkwing-Duck/
 ├── explain.md
 ├── LICENSE
 ├── opencode.json
+├── .mcp.json
+├── .codex/config.toml
+├── .cursor/mcp.json
+├── .vscode/mcp.json
 ├── pyproject.toml
 ├── .gitignore
 ├── assets/
@@ -52,6 +56,7 @@ Darkwing-Duck/
 │       ├── audit.py
 │       ├── cli.py
 │       ├── mcp_server.py
+│       ├── mcp_setup.py
 │       ├── async_api.py
 │       ├── sync_api.py
 │       ├── py.typed
@@ -170,13 +175,15 @@ Darkwing-Duck/
 - **`dom/element.py` (`AsyncElementHandle`)**: Separates **DOM-backed operations** (`text_content`, `inner_text`, `inner_html`, `get_attribute`, `input_value`, `is_visible`, `is_enabled`, `is_checked`, `bounding_box` via `DOM.getBoxModel` with `getBoundingClientRect` fallback, `scroll_into_view` via `DOM.scrollIntoViewIfNeeded`, `focus`, `clear`, `fill` with native setter + `input`/`change` events, `select_option` handling single and `<select multiple>` DOM semantics, and `dispose`) from **physical CDP input operations** (`click`, `dblclick`, `hover`, `type_text`, `press`).
 - **`dom/locator.py` (`AsyncLocator`)**: Lazy CSS locator supporting `.first`, `.last`, `.nth()`, `count()`, `wait_for(state="attached"|"detached"|"visible"|"hidden")`, strict ambiguity errors (`SelectorError` when >1 element matches without narrowing), automatic wait-until-visible retries, and temporary handle disposal.
 
-## 9. Synchronous, asynchronous & MCP interfaces (`async_api.py`, `sync_api.py`, `mcp_server.py`)
+## 9. Synchronous, asynchronous & MCP interfaces (`async_api.py`, `sync_api.py`, `mcp_server.py`, `mcp_setup.py`)
 
 `async_api.py` exposes `AsyncBrowser`, `AsyncBrowserContext`, `AsyncPage`, `AsyncFrame`, `AsyncLocator`, `AsyncElementHandle`, `AsyncMouse`, and `AsyncKeyboard` directly on the caller's `asyncio` loop.
 
 `sync_api.py` runs one dedicated background `asyncio` event loop thread (`_LoopPortal`) per `Browser` instance, forwarding synchronous calls via `asyncio.run_coroutine_threadsafe` and dispatching user event callbacks on a dedicated callback worker executor so callbacks never deadlock the CDP loop thread. Blocking synchronous calls from inside the portal loop thread fail fast with `DarkwingDuckError`.
 
-`mcp_server.py` implements a dependency-free JSON-RPC 2.0 stdio MCP server (`DarkwingMCPServer`, `run_stdio_server`) exposed via `darkwing-duck mcp` and pre-configured for OpenCode in `opencode.json`. It holds one managed `AsyncBrowser` + `Policy`, enforces optional server-locked host allowlists (`--allowed-host` / `DARKWING_ALLOWED_HOSTS`), exposes 15 browser/page/DOM/input/audit tools, and maps policy/challenge exceptions into structured `isError` tool results.
+`mcp_server.py` implements a dependency-free JSON-RPC 2.0 stdio MCP server (`DarkwingMCPServer`, `run_stdio_server`) exposed via `darkwing-duck mcp`. It supports MCP versions `2024-11-05` through `2025-11-25`, dispatches requests concurrently so `ping`/`notifications/cancelled`/discovery calls (`resources/list`, `prompts/list`, `logging/setLevel`) stay non-blocking while stateful browser/DOM/input tools serialize under `_tool_lock`, isolates Python `sys.stdout` to `sys.stderr` to protect JSON-RPC framing, enforces optional server-locked host allowlists (`--allowed-host` / `DARKWING_ALLOWED_HOSTS`), exposes 15 tools, and maps policy/challenge exceptions into structured `isError` results.
+
+`mcp_setup.py` powers `darkwing-duck mcp-setup` to generate or safely merge MCP entries across Antigravity, Codex, OpenCode, Claude Code, Claude Desktop, Cursor, VS Code, and Windsurf without clobbering existing client configs.
 
 ## 10. CDP domains used
 
@@ -192,5 +199,5 @@ Darkwing-Duck/
 
 ## 11. Testing & verification
 
-- **Unit suite (`tests/unit/`, 58 tests):** Tests pure-Python policy, classification, audit logging, CLI `report` & `doctor` & `mcp`, stdio MCP server protocol/errors, `LaunchConfig`, CDP protocol framing, `EventDispatcher`, multiplexed `CDPConnection` + loopback `WebsocketsAsyncTransport`, `BrowserProcessManager`, `TargetManager`, `NetworkMonitor`, `AsyncMouse`/`AsyncKeyboard`, `AsyncLocator`, `NavigationController`, `AsyncBrowser`, and `Browser` sync portal.
+- **Unit suite (`tests/unit/`, 60 tests):** Tests pure-Python policy, classification, audit logging, CLI `report` & `doctor` & `mcp` & `mcp-setup`, stdio MCP server protocol/concurrency/errors, `LaunchConfig`, CDP protocol framing, `EventDispatcher`, multiplexed `CDPConnection` + loopback `WebsocketsAsyncTransport`, `BrowserProcessManager`, `TargetManager`, `NetworkMonitor`, `AsyncMouse`/`AsyncKeyboard`, `AsyncLocator`, `NavigationController`, `AsyncBrowser`, and `Browser` sync portal.
 - **Integration suite (`tests/integration/`, 2 tests):** Uses local `ThreadingHTTPServer` (`tests/fixtures/http_server.py`) and real headless Chrome (`Chrome/158.0.8127.38` on the development host) to verify `Browser.launch` & `AsyncBrowser.launch`, temp/persistent profile management, navigation, redirects, BFCache history moves, DOM inspection, form controls, physical mouse/keyboard events, context storage isolation, policy enforcement, and CLI reporting.
