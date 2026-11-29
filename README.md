@@ -8,14 +8,14 @@
 
 # Darkwing-Duck
 
-### A policy-first Playwright automation facade
+### A policy-first native CDP Chromium automation framework
 
-**Check navigation policy, pace requests, classify blocks, and stand down cleanly.**<br>
-Deterministic, diagnosable, and built for authorized browser workflows.
+**Independent Chromium launching, CDP WebSocket multiplexing, DOM/input engines, and policy governance.**<br>
+Deterministic, diagnosable, and built without Playwright, Selenium, or Puppeteer.
 
 [![Python 3.10+](https://img.shields.io/badge/python-%3E%3D3.10-blue?logo=python&logoColor=white)](https://www.python.org/)&nbsp;&nbsp;&nbsp;&nbsp;
-[![Playwright 1.45+](https://img.shields.io/badge/playwright-%3E%3D1.45%2C%3C2-2EAD33?logo=playwright&logoColor=white)](https://playwright.dev/python/)&nbsp;&nbsp;&nbsp;&nbsp;
-[![Tests: 38 passing](https://img.shields.io/badge/tests-38%20passing-brightgreen)](./tests)&nbsp;&nbsp;&nbsp;&nbsp;
+[![Transport: Native CDP](https://img.shields.io/badge/protocol-Native%20CDP-4285F4?logo=googlechrome&logoColor=white)](https://chromedevtools.github.io/devtools-protocol/)&nbsp;&nbsp;&nbsp;&nbsp;
+[![Tests: 55 passing](https://img.shields.io/badge/tests-55%20passing-brightgreen)](./tests)&nbsp;&nbsp;&nbsp;&nbsp;
 [![Architecture: explain.md](https://img.shields.io/badge/docs-explain.md-blue)](./explain.md)&nbsp;&nbsp;&nbsp;&nbsp;
 [![License: MIT](https://img.shields.io/badge/license-MIT-green)](./LICENSE)
 
@@ -26,26 +26,26 @@ Deterministic, diagnosable, and built for authorized browser workflows.
 &nbsp;
 
 > [!IMPORTANT]
-> Darkwing-Duck is **not** an anti-detect or stealth browser. It does not spoof browser
-> fingerprints, hide Playwright/CDP automation, solve CAPTCHAs, rotate proxies, or
-> defeat WAF controls. Use it only on systems and websites you own or are explicitly
-> authorized to automate. See [Responsible use & non-goals](#-responsible-use--non-goals).
+> Darkwing-Duck is **not** an anti-detect or stealth browser. It does not inject
+> page-side stealth scripts, spoof browser fingerprints, hide automation, solve
+> CAPTCHAs, rotate proxies, or bypass WAF controls. Use it only on systems and
+> websites you own or are explicitly authorized to automate.
 
-## Enforce policy at the navigation boundary
+## Built natively on the Chrome DevTools Protocol
 
-Darkwing-Duck wraps common Playwright workflows and runs every navigation through a five-stage pipeline:
+Darkwing-Duck owns its entire browser automation stack in Python:
 
-1. **Validate** scheme (`http`/`https`), hostname, port, and configured `allowed_hosts` patterns (`example.com`, `*.example.com`).
-2. **Consult** the destination origin's `/robots.txt` under a thread-safe per-origin cache.
-3. **Pace** navigations independently per hostname using a monotonic slot scheduler.
-4. **Classify** responses for Cloudflare `cf-mitigated: challenge` headers, challenge markup, HTTP `429` (`Retry-After`), `401`/`403`, and `5xx` errors — raising typed `DarkwingDuckError` exceptions instead of retrying blindly.
-5. **Audit** sanitized origins (`scheme://host[:port]`), statuses, and verdicts in memory and optional JSON Lines — omitting paths, query strings, credentials, cookies, headers, and response bodies.
+1. **Managed Chromium launcher:** Discovers installed Chrome/Chromium binaries (`find_chromium_executable`), spawns with `--remote-debugging-port=0` bound strictly to `127.0.0.1`, discovers endpoints via `DevToolsActivePort` or `/json/version`, and cleans temporary profiles safely on shutdown.
+2. **Multiplexed CDP transport:** Connects over `websockets` (`WebsocketsAsyncTransport`), correlates concurrent command IDs with `asyncio.Future`s, dispatches async CDP events, and routes flat target `sessionId`s (`Target.attachToTarget`).
+3. **Policy gate & network monitor:** Intercepts `Document` requests via `Fetch.enable` (`Fetch.requestPaused`) to enforce `allowed_hosts`, `robots.txt`, and per-host pacing before requests leave the browser, while `Network.enable` tracks requests, redirects, timing, and failures.
+4. **Navigation, DOM & physical input:** Drives `Page`, `Runtime`, `DOM`, `Emulation`, and `Input` CDP domains directly for CSS locators, form controls, DOM inspection, physical mouse clicks/scrolling, and keyboard chords.
+5. **Sync & async ergonomics:** Exposes `AsyncBrowser` for `asyncio` applications and `Browser` (via a dedicated background event-loop portal) for synchronous scripts — sharing one CDP core with zero duplicated protocol logic.
 
 > [!NOTE]
-> The route guard inspects requests where `is_navigation_request()` is true, allowing page
-> subresources (scripts, stylesheets, images, XHR/fetch) through without per-asset pacing.
-> `Policy`, `AuditLog`, `classify_response`, and `darkwing-duck report` require only the
-> Python standard library; Playwright is needed only when driving browsers via `sync_api` or `async_api`.
+> `Fetch.enable` intercepts `resourceType="Document"` navigation requests (top-level
+> navigations, redirects, iframes, and link clicks), while `Network.enable` monitors all
+> network activity (`Document` plus scripts, stylesheets, images, XHR/Fetch).
+> The only runtime package dependency is `websockets>=13,<18`.
 
 &nbsp;
 
@@ -53,32 +53,26 @@ Darkwing-Duck wraps common Playwright workflows and runs every navigation throug
 
 ### Installation
 
+Requires **Python 3.10+** and a local **Google Chrome** or **Chromium** installation:
+
 ```sh
 python -m venv .venv && . .venv/bin/activate
-pip install -e '.[playwright]'
-python -m playwright install chromium
+pip install -e .
+darkwing-duck doctor
 ```
 
 Or install directly from GitHub:
 
 ```sh
-pip install "git+https://github.com/Aadrit555/Darkwing-Duck.git[playwright]"
+pip install "git+https://github.com/Aadrit555/Darkwing-Duck.git"
 ```
 
-On Windows PowerShell, activate with `.venv\Scripts\Activate.ps1`. Pure-Python policy evaluation, response classification, and CLI log reporting work with zero external dependencies (`pip install -e .`).
+On Windows PowerShell, activate `.venv\Scripts\Activate.ps1`. Use `LaunchConfig(executable_path=...)` or `DARKWING_CHROMIUM_PATH` if Chrome/Chromium is in a custom location.
 
-### Synchronous automation
+### Synchronous API
 
 ```python
-from darkwing_duck import (
-    AccessDenied,
-    ChallengeEncountered,
-    HostNotAllowed,
-    Policy,
-    RateLimited,
-    RobotsDenied,
-)
-from darkwing_duck.sync_api import sync_playwright
+from darkwing_duck import Browser, ChallengeEncountered, Policy, RateLimited
 
 policy = Policy(
     allowed_hosts=["example.com", "*.example.com"],
@@ -87,32 +81,26 @@ policy = Policy(
     audit_path="artifacts/darkwing-duck.jsonl",
 )
 
-with sync_playwright(policy=policy) as p:
-    browser = p.chromium.launch(headless=False)
+with Browser.launch(policy=policy, headless=False) as browser:
     page = browser.new_page()
     try:
         page.goto("https://example.com")
-        page.get_by_role("link", name="More information").click()
-    except (HostNotAllowed, RobotsDenied) as exc:
-        print(f"Blocked by local policy: {exc}")
+        print(page.title())
+        page.locator("a").first.click()
+    except ChallengeEncountered as exc:
+        print(f"Challenge detected ({exc.marker or 'header'}). Stopping automation.")
     except RateLimited as exc:
         print(f"Slow down; retry-after={exc.retry_after}")
-    except ChallengeEncountered:
-        # Stop automation; an authorized operator may inspect manually.
-        page.pause()
-    except AccessDenied as exc:
-        print(f"Access denied (HTTP {exc.status}): {exc}")
     finally:
         print(policy.audit.summary())
-        browser.close()
 ```
 
-### Asynchronous automation
+### Asynchronous API
 
 ```python
 import asyncio
-from darkwing_duck import ChallengeEncountered, Policy, RateLimited
-from darkwing_duck.async_api import async_playwright
+from darkwing_duck import ChallengeEncountered, Policy
+from darkwing_duck.async_api import AsyncBrowser
 
 
 async def main() -> None:
@@ -120,107 +108,82 @@ async def main() -> None:
         allowed_hosts=["example.com"],
         audit_path="artifacts/darkwing-duck.jsonl",
     )
-    async with async_playwright(policy=policy) as p:
-        browser = await p.chromium.launch(headless=False)
+    async with await AsyncBrowser.launch(policy=policy) as browser:
         page = await browser.new_page()
-        try:
-            await page.goto("https://example.com")
-        except RateLimited as exc:
-            print(f"Rate limited; retry-after={exc.retry_after}")
-        except ChallengeEncountered:
-            await page.pause()
-        finally:
-            print(policy.audit.summary())
-            await browser.close()
+        await page.goto("https://example.com")
+        print(await page.title())
+
+        # Direct CDP command & event subscription
+        page.on("Page.loadEventFired", lambda params: print("Loaded:", params))
+        await page.locator("#search").fill("darkwing")
+        await page.keyboard.press("Enter")
 
 
 if __name__ == "__main__":
     asyncio.run(main())
 ```
 
-### Diagnostic CLI
-
-Summarize a persisted JSON Lines audit log and print remediation suggestions:
+### CLI diagnostics
 
 ```sh
+# Check Python, websockets, and Chrome/Chromium discovery
+darkwing-duck doctor
+
+# Summarize a persisted JSON Lines audit log
 darkwing-duck report artifacts/darkwing-duck.jsonl
-# or without console-script PATH:
-python -m darkwing_duck report artifacts/darkwing-duck.jsonl
 ```
 
-Runnable scripts are also included in [`examples/sync_example.py`](./examples/sync_example.py) and [`examples/async_example.py`](./examples/async_example.py).
+Runnable scripts live in [`examples/sync_example.py`](./examples/sync_example.py) and [`examples/async_example.py`](./examples/async_example.py).
 
 &nbsp;
 
-## Configuration & classification
+## Public API & Configuration
 
-### `Policy` options
+### Core objects (`Browser` / `AsyncBrowser`)
 
-| Parameter | Default | Behavior |
-| --- | --- | --- |
-| `allowed_hosts` | `None` | Sequence of exact (`example.com`) or wildcard (`*.example.com`, matches apex + subdomains) host patterns; rejects plain strings. |
-| `respect_robots` | `True` | Fetches `<origin>/robots.txt` with `user_agent` and checks `RobotFileParser.can_fetch()`. HTTP 404 is treated as no rules. |
-| `requests_per_second` | `0.5` | Finite positive navigation rate limit enforced independently per hostname (`1 / requests_per_second` seconds). |
-| `user_agent` | `"DarkwingDuck/0.1"` | Sent only on `robots.txt` fetches and parser checks; never alters Chromium's browser `User-Agent`. |
-| `robots_timeout_seconds` | `5.0` | Timeout in seconds for `robots.txt` HTTP retrieval. |
-| `robots_cache_seconds` | `900.0` | In-memory TTL in seconds for parsed per-origin `robots.txt` rules. |
-| `robots_error_mode` | `"deny"` | `"deny"` raises `RobotsUnavailable` on non-404 fetch errors; `"allow"` proceeds without caching the failure. |
-| `audit_path` | `None` | Optional JSON Lines (`.jsonl`) append path; parent directories are created automatically. |
+| Object | Capabilities |
+| --- | --- |
+| `Browser` / `AsyncBrowser` | `launch()`, `connect()`, `new_context()`, `new_page()`, `contexts`, `pages`, `version()`, `is_connected()`, `close()` |
+| `BrowserContext` / `AsyncBrowserContext` | Isolated storage/cookie contexts via `Target.createBrowserContext`, `new_page()`, `pages`, `close()` |
+| `Page` / `AsyncPage` | `goto()`, `reload()`, `go_back()`, `go_forward()`, `title()`, `content()`, `evaluate()`, `locator()`, `query_selector()`, `wait_for_selector()`, `wait_for_load_state()`, `set_viewport_size()`, `bring_to_front()`, `on()`/`once()`/`off()`, `close()` |
+| `Frame` / `AsyncFrame` | Frame-scoped `evaluate()`, `title()`, `content()`, `locator()`, `query_selector()`, `goto()` |
+| `Locator` / `AsyncLocator` | CSS selectors, `.first`/`.last`/`.nth()`, `count()`, `wait_for()`, `text_content()`, `inner_text()`, `inner_html()`, `get_attribute()`, `input_value()`, `is_visible()`, `is_enabled()`, `is_disabled()`, `is_checked()`, `bounding_box()`, `scroll_into_view()`, `fill()`, `clear()`, `select_option()`, `click()`, `dblclick()`, `hover()`, `type_text()`, `press()`, `check()`, `uncheck()` |
+| `ElementHandle` / `AsyncElementHandle` | Concrete `Runtime` RemoteObject handles with DOM and CDP Input operations plus `dispose()` |
+| `Mouse` / `AsyncMouse` | Physical `Input.dispatchMouseEvent`: `move()`, `down()`, `up()`, `click()`, `dblclick()`, `wheel()` |
+| `Keyboard` / `AsyncKeyboard` | Physical `Input.dispatchKeyEvent`: `down()`, `up()`, `press()` (chords like `"Control+a"`), `type_text()` |
+| `Request`, `Response`, `RedirectHop` | Network metadata (`status`, lowercased `headers`, `redirect_chain`, `timing`, `failure_text`, `verdict`) |
 
-### Response & policy outcomes
+### `Policy` & `LaunchConfig`
 
-| Condition | `Verdict` / Audit | Typed exception |
-| --- | --- | --- |
-| Malformed URL or non-`http(s)` scheme | `unsupported_scheme` | `UnsupportedScheme` (`PolicyViolation`) |
-| Host outside `allowed_hosts` | `host_not_allowed` | `HostNotAllowed` (`PolicyViolation`) |
-| Disallowed by `robots.txt` | `robots_denied` | `RobotsDenied` (`PolicyViolation`) |
-| `robots.txt` fetch failed (`"deny"`) | `robots_unavailable` | `RobotsUnavailable` (`PolicyViolation`) |
-| `cf-mitigated: challenge` or challenge HTML marker | `challenge` | `ChallengeEncountered` |
-| HTTP `429` (`Retry-After` delta or HTTP-date) | `rate_limited` | `RateLimited` (`.retry_after`) |
-| HTTP `401` or `403` without challenge marker | `access_denied` | `AccessDenied` |
-| HTTP `500`–`599` | `server_error` | `ServerFailure` |
+- **`Policy`**: `allowed_hosts`, `respect_robots`, `requests_per_second` (`0.5`), `user_agent` (sent only on `robots.txt` fetches), `robots_timeout_seconds`, `robots_cache_seconds`, `robots_error_mode` (`"deny"` / `"allow"`), `audit_path`.
+- **`LaunchConfig`**: `headless` (`True`), `executable_path`, `user_data_dir` (temporary profile when omitted, preserved when provided), `args` (rejects non-loopback `--remote-debugging-address`), `slow_mo_ms`, `startup_timeout_seconds`, `command_timeout_seconds`, `navigation_timeout_seconds`, `viewport_width`, `viewport_height`.
+- **Typed exceptions (`DarkwingDuckError`)**: `UnsupportedScheme`, `HostNotAllowed`, `RobotsDenied`, `RobotsUnavailable`, `ChallengeEncountered`, `RateLimited`, `AccessDenied`, `ServerFailure`, `BrowserLaunchError`, `ConnectionClosedError`, `CDPError`, `NavigationError`, `DarkwingTimeoutError`, `SelectorError`, `ElementNotFoundError`.
 
 &nbsp;
 
-## How Darkwing-Duck works
+## Known limitations
 
-Full technical architecture is documented in [`explain.md`](./explain.md); in short:
-
-1. **Per-page isolation.** `PageStateRegistry` tracks an independent `PageState` per `Page` (inherited by its `Frame`, `Locator`, and `FrameLocator` proxies) so concurrent navigations on separate pages never cross-contaminate blocked errors or verdicts.
-2. **Route guard & context hooking.** Wrapping a `Page` registers a `**/*` route handler and `"response"` listener; wrapping a `BrowserContext` also hooks its `"page"` event so dynamically opened popups receive guards automatically.
-3. **Deduplicated response auditing.** `PageState.observe_response()` caches the latest 64 audited `Response` objects by identity so listener callbacks plus direct `goto()` return values emit one `navigation_response` event.
-4. **Non-blocking async facade.** `async_api` distinguishes coroutine methods from synchronous Playwright methods (`page.locator()`, `page.get_by_role()`) via `inspect.iscoroutinefunction()`, installs guards lazily under an `asyncio.Lock`, and runs `Policy.before_navigation()` in `asyncio.to_thread()`.
-5. **Action-triggered navigation checks.** Direct navigations (`goto`, `reload`, `go_back`, `go_forward`) and navigation-capable interactions (`click`, `dblclick`, `press`, `check`, `uncheck`, `select_option`, `tap`) pop queued `PolicyViolation` blocks or translate the latest verdict into typed exceptions.
+- **CSS selectors only:** `Locator` and `query_selector()` accept CSS selectors (not Playwright role/text/XPath engines).
+- **Document-level Fetch policy:** `Fetch.enable` pauses `Document` navigations to enforce `Policy`; non-document subresources (`Script`, `Image`, `XHR`, `Fetch`) are observed via `Network` without per-request pacing or allowlist blocking.
+- **Heuristic challenge classification:** `classify.py` detects explicit HTTP statuses (`401`/`403`/`429`/`5xx`), `cf-mitigated: challenge`, and a fixed marker list (`cf-chl-`, `cf_chl_`, `challenges.cloudflare.com`, `checking your browser`, `verify you are human`, `g-recaptcha`, `hcaptcha`, `arkoselabs`, `px-captcha`, `datadome`).
+- **Process-local policy state:** Per-host pacing schedules and `robots.txt` caches live in memory per `Policy` instance.
+- **No multi-browser support:** Targets Chromium/Chrome CDP exclusively (Firefox/WebKit are out of scope).
 
 &nbsp;
 
-## Compatibility & limitations
-
-- **Alpha proxy scope:** Wraps `Playwright`, `BrowserType`, `Browser`, `BrowserContext`, `Page`, `Frame`, `Locator`, and `FrameLocator`. Raw CDP sessions, service-worker traffic, and unwrapped Playwright objects are not governed.
-- **Custom route handlers:** If your code calls `page.route()` or `page.unroute()`, verify handler ordering alongside Darkwing-Duck's `**/*` route.
-- **Heuristic challenge scan:** `detect_challenge_markup()` scans for known strings (`cf-chl-`, `cf_chl_`, `challenges.cloudflare.com`, `checking your browser`, `verify you are human`, `g-recaptcha`, `hcaptcha`, `arkoselabs`, `px-captcha`, `datadome`); custom WAF pages without these markers are not flagged automatically.
-- **Mock-backed test suite:** Current unit and CLI tests verify pure-Python modules, CLI output, and sync/async facades using faithful Playwright test doubles plus real Playwright driver startup/shutdown, rather than a live Chromium integration suite.
-- **Process-local state:** Pacing schedules and `robots.txt` caches live in memory per `Policy` instance.
-
-&nbsp;
-
-## Development
+## Development & testing
 
 ```sh
-pip install -e '.[playwright,test,dev]'
+pip install -e '.[test,dev]'
 pytest
 ruff check src tests examples
 mypy src examples/sync_example.py examples/async_example.py
 python -m build
 ```
 
-## Responsible use & non-goals
-
-Darkwing-Duck is designed strictly for transparent, authorized automation, QA workflows, and internal tooling:
-
-- **No stealth or evasion:** Does not patch Chromium, alter navigator/WebGL/Canvas fingerprints, conceal CDP, or spoof human mouse/keyboard jitter.
-- **No challenge solving or bypass:** Detected CAPTCHAs and WAF challenges stop execution immediately so an operator can review manually or arrange official API/allowlist access.
+- **Unit tests (`tests/unit/`, 53 tests):** Mock-transport and pure-Python tests covering CDP framing, session multiplexing, timeouts, disconnects, Chromium discovery, `LaunchConfig`, `NetworkMonitor`, DOM/locators, mouse/keyboard input, navigation lifecycle, policy engine, audit log, and CLI.
+- **Integration tests (`tests/integration/`, 2 end-to-end tests):** Launch real headless Chrome against a local `ThreadingHTTPServer` (`tests/fixtures/http_server.py`) verifying sync & async navigation, redirects, BFCache `go_back()`/`go_forward()`, DOM selection, form controls, physical mouse/keyboard input, context isolation, policy exceptions, temp/persistent profile cleanup, and CLI reporting.
 
 ## License & feedback
 
-Released under the [MIT License](./LICENSE). Questions, bug reports, and design feedback are welcome via [GitHub Issues](https://github.com/Aadrit555/Darkwing-Duck/issues) and [GitHub Discussions](https://github.com/Aadrit555/Darkwing-Duck/discussions).
+Released under the [MIT License](./LICENSE). For full technical architecture details see [`explain.md`](./explain.md). Feedback and bug reports are welcome via [GitHub Issues](https://github.com/Aadrit555/Darkwing-Duck/issues) and [GitHub Discussions](https://github.com/Aadrit555/Darkwing-Duck/discussions).
