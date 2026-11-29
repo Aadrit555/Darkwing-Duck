@@ -2,14 +2,17 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
+import queue
+import time
 from pathlib import Path
 from typing import Any
 
 import pytest
 
 from darkwing_duck.exceptions import HostNotAllowed
-from darkwing_duck.mcp_server import DarkwingMCPServer
+from darkwing_duck.mcp_server import DarkwingMCPServer, run_stdio_server
 
 
 async def test_mcp_initialize_list_tools_and_doctor(tmp_path: Path) -> None:
@@ -112,3 +115,134 @@ async def test_mcp_error_handling_and_locked_allowlist(monkeypatch: pytest.Monke
         }
     )
     assert audit_resp is not None and audit_resp["result"]["isError"] is False
+
+
+async def test_mcp_discovery_versions_concurrency_and_cancellation(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    server = DarkwingMCPServer()
+
+    for version in ("2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05"):
+        resp = await server.handle_message(
+            {
+                "jsonrpc": "2.0",
+                "id": version,
+                "method": "initialize",
+                "params": {"protocolVersion": version},
+            }
+        )
+        assert resp is not None and resp["result"]["protocolVersion"] == version
+
+    fallback = await server.handle_message(
+        {
+            "jsonrpc": "2.0",
+            "id": 99,
+            "method": "initialize",
+            "params": {"protocolVersion": "1999-01-01"},
+        }
+    )
+    assert fallback is not None and fallback["result"]["protocolVersion"] == "2024-11-05"
+
+    res_list = await server.handle_message(
+        {"jsonrpc": "2.0", "id": 100, "method": "resources/list"}
+    )
+    assert res_list == {
+        "jsonrpc": "2.0",
+        "id": 100,
+        "result": {"resources": []},
+    }
+    assert await server.handle_message(
+        {"jsonrpc": "2.0", "id": 101, "method": "resources/templates/list"}
+    ) == {"jsonrpc": "2.0", "id": 101, "result": {"resourceTemplates": []}}
+    assert await server.handle_message({"jsonrpc": "2.0", "id": 102, "method": "prompts/list"}) == {
+        "jsonrpc": "2.0",
+        "id": 102,
+        "result": {"prompts": []},
+    }
+    assert await server.handle_message(
+        {"jsonrpc": "2.0", "id": 103, "method": "logging/setLevel", "params": {"level": "info"}}
+    ) == {"jsonrpc": "2.0", "id": 103, "result": {}}
+
+    # Verify ping and cancellation work without blocking behind slow browser tools
+    started = asyncio.Event()
+
+    async def slow_navigate(_args: dict[str, Any]) -> dict[str, Any]:
+        started.set()
+        await asyncio.sleep(30)
+        return {"status": "done"}
+
+    server._handlers["page_navigate"] = slow_navigate
+
+    class _FakeBuffer:
+        def __init__(self) -> None:
+            self._queue: queue.SimpleQueue[bytes] = queue.SimpleQueue()
+            self.written: list[bytes] = []
+
+        def push(self, obj: Any, *, prefix: str = "") -> None:
+            self._queue.put((prefix + json.dumps(obj) + "\n").encode("utf-8"))
+
+        def close(self) -> None:
+            self._queue.put(b"")
+
+        def readline(self) -> bytes:
+            while True:
+                try:
+                    return self._queue.get(timeout=0.05)
+                except queue.Empty:
+                    time.sleep(0.005)
+
+        def write(self, data: bytes) -> int:
+            self.written.append(data)
+            return len(data)
+
+        def flush(self) -> None:
+            pass
+
+    class _FakeStream:
+        def __init__(self, buf: _FakeBuffer) -> None:
+            self.buffer = buf
+
+        def write(self, text: str) -> int:
+            return len(text)
+
+        def flush(self) -> None:
+            pass
+
+    in_buf = _FakeBuffer()
+    out_buf = _FakeBuffer()
+    monkeypatch.setattr("sys.stdin", _FakeStream(in_buf))
+    monkeypatch.setattr("sys.stdout", _FakeStream(out_buf))
+
+    task = asyncio.create_task(run_stdio_server(server))
+    in_buf.push(
+        {
+            "jsonrpc": "2.0",
+            "id": "nav1",
+            "method": "tools/call",
+            "params": {
+                "name": "page_navigate",
+                "arguments": {"url": "https://example.com"},
+            },
+        },
+        prefix="\ufeff",
+    )
+    await asyncio.wait_for(started.wait(), timeout=2.0)
+
+    # Send ping + batch while nav1 is suspended; ping should answer before cancellation
+    in_buf.push({"jsonrpc": "2.0", "id": "p1", "method": "ping"})
+    in_buf.push([{"jsonrpc": "2.0", "id": "b1", "method": "prompts/list"}])
+    await asyncio.sleep(0.05)
+    in_buf.push(
+        {
+            "jsonrpc": "2.0",
+            "method": "notifications/cancelled",
+            "params": {"requestId": "nav1"},
+        }
+    )
+    in_buf.close()
+    await asyncio.wait_for(task, timeout=2.0)
+
+    decoded = [json.loads(raw.decode("utf-8")) for raw in out_buf.written]
+    assert {"jsonrpc": "2.0", "id": "p1", "result": {}} in decoded
+    assert [{"jsonrpc": "2.0", "id": "b1", "result": {"prompts": []}}] in decoded
+    assert not any(isinstance(item, dict) and item.get("id") == "nav1" for item in decoded)

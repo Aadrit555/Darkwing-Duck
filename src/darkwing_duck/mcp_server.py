@@ -24,7 +24,8 @@ from .exceptions import (
 from .page import AsyncPage
 from .policy import Policy
 
-_SUPPORTED_PROTOCOL_VERSIONS = ("2025-06-18", "2025-03-26", "2024-11-05")
+_SUPPORTED_PROTOCOL_VERSIONS = ("2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05")
+_STATELESS_TOOLS = frozenset({"darkwing_doctor", "browser_status", "audit_summary"})
 
 _ToolFn = Callable[[dict[str, Any]], Awaitable[dict[str, Any]]]
 
@@ -221,6 +222,7 @@ class DarkwingMCPServer:
 
         self._browser: AsyncBrowser | None = None
         self._active_target_id: str | None = None
+        self._tool_lock = asyncio.Lock()
         self._policy = Policy(
             allowed_hosts=self._locked_allowed_hosts,
             respect_robots=default_respect_robots,
@@ -279,6 +281,18 @@ class DarkwingMCPServer:
         if method == "ping":
             return _jsonrpc_result(msg_id, {})
 
+        if method == "logging/setLevel":
+            return _jsonrpc_result(msg_id, {})
+
+        if method == "resources/list":
+            return _jsonrpc_result(msg_id, {"resources": []})
+
+        if method == "resources/templates/list":
+            return _jsonrpc_result(msg_id, {"resourceTemplates": []})
+
+        if method == "prompts/list":
+            return _jsonrpc_result(msg_id, {"prompts": []})
+
         if method == "tools/list":
             return _jsonrpc_result(msg_id, {"tools": _TOOL_DEFINITIONS})
 
@@ -291,7 +305,12 @@ class DarkwingMCPServer:
                 return _jsonrpc_error(msg_id, -32602, "Tool arguments must be an object")
 
             try:
-                payload = await self._handlers[tool_name](arguments)
+                handler = self._handlers[tool_name]
+                if tool_name in _STATELESS_TOOLS:
+                    payload = await handler(arguments)
+                else:
+                    async with self._tool_lock:
+                        payload = await handler(arguments)
                 return _jsonrpc_result(
                     msg_id,
                     {
@@ -590,19 +609,81 @@ def _jsonrpc_error(msg_id: Any, code: int, message: str) -> dict[str, Any]:
 async def run_stdio_server(server: DarkwingMCPServer) -> None:
     """Read newline-delimited JSON-RPC frames from stdin and write responses to stdout."""
     write_lock = asyncio.Lock()
+    raw_out = getattr(sys.stdout, "buffer", None)
+    orig_stdout = sys.stdout
+    # Keep Python print() off stdout so dependencies/callbacks cannot corrupt JSON-RPC framing.
+    if raw_out is not None and sys.stderr is not None:
+        sys.stdout = sys.stderr
 
-    async def _write(payload: dict[str, Any]) -> None:
-        encoded = (json.dumps(payload) + "\n").encode("utf-8")
+    async def _write(payload: dict[str, Any] | list[dict[str, Any]]) -> None:
+        text = json.dumps(payload) + "\n"
         async with write_lock:
-            sys.stdout.buffer.write(encoded)
-            sys.stdout.buffer.flush()
+            if raw_out is not None:
+                raw_out.write(text.encode("utf-8"))
+                raw_out.flush()
+            else:  # pragma: no cover
+                orig_stdout.write(text)
+                orig_stdout.flush()
+
+    inflight_tasks: set[asyncio.Task[None]] = set()
+    inflight_by_id: dict[str | int, asyncio.Task[None]] = {}
+
+    async def _run_one(msg: dict[str, Any], req_key: str | int | None) -> None:
+        try:
+            response = await server.handle_message(msg)
+        except asyncio.CancelledError:
+            return
+        except Exception as exc:
+            if sys.stderr is not None:
+                traceback.print_exc(file=sys.stderr)
+            if msg.get("id") is not None:
+                response = _jsonrpc_error(msg["id"], -32603, f"Internal error: {exc}")
+            else:
+                response = None
+        finally:
+            if req_key is not None:
+                inflight_by_id.pop(req_key, None)
+
+        if response is not None:
+            await _write(response)
+
+    async def _run_batch(batch: list[Any]) -> None:
+        replies: list[dict[str, Any]] = []
+        for item in batch:
+            if not isinstance(item, dict):
+                replies.append(
+                    _jsonrpc_error(None, -32600, "Invalid Request: expected JSON object")
+                )
+                continue
+            try:
+                reply = await server.handle_message(item)
+            except asyncio.CancelledError:
+                return
+            except Exception as exc:
+                if sys.stderr is not None:
+                    traceback.print_exc(file=sys.stderr)
+                if item.get("id") is not None:
+                    reply = _jsonrpc_error(item["id"], -32603, f"Internal error: {exc}")
+                else:
+                    reply = None
+            if reply is not None:
+                replies.append(reply)
+        if replies:
+            await _write(replies)
+
+    def _spawn(coro: Any, *, req_key: str | int | None = None) -> None:
+        task: asyncio.Task[None] = asyncio.create_task(coro)
+        inflight_tasks.add(task)
+        if req_key is not None:
+            inflight_by_id[req_key] = task
+        task.add_done_callback(inflight_tasks.discard)
 
     try:
         while True:
             raw_line = await asyncio.to_thread(sys.stdin.buffer.readline)
             if not raw_line:
                 break
-            line = raw_line.decode("utf-8", errors="replace").strip()
+            line = raw_line.decode("utf-8", errors="replace").lstrip("\ufeff").strip()
             if not line:
                 continue
             try:
@@ -610,19 +691,43 @@ async def run_stdio_server(server: DarkwingMCPServer) -> None:
             except json.JSONDecodeError as exc:
                 await _write(_jsonrpc_error(None, -32700, f"Parse error: {exc}"))
                 continue
+
+            if isinstance(msg, list):
+                if not msg:
+                    await _write(_jsonrpc_error(None, -32600, "Invalid Request: empty batch"))
+                    continue
+                _spawn(_run_batch(msg))
+                continue
+
             if not isinstance(msg, dict):
                 await _write(_jsonrpc_error(None, -32600, "Invalid Request: expected JSON object"))
                 continue
 
-            try:
-                response = await server.handle_message(msg)
-            except Exception as exc:
-                traceback.print_exc(file=sys.stderr)
-                if msg.get("id") is not None:
-                    response = _jsonrpc_error(msg["id"], -32603, f"Internal error: {exc}")
-                else:
-                    response = None
-            if response is not None:
-                await _write(response)
+            if msg.get("method") == "notifications/cancelled":
+                params = msg.get("params") or {}
+                if isinstance(params, dict):
+                    cancel_id = params.get("requestId")
+                    if isinstance(cancel_id, (str, int)) and not isinstance(cancel_id, bool):
+                        target = inflight_by_id.get(cancel_id)
+                        if target is not None:
+                            target.cancel()
+                continue
+
+            raw_id = msg.get("id")
+            req_key = (
+                raw_id
+                if isinstance(raw_id, (str, int)) and not isinstance(raw_id, bool)
+                else None
+            )
+            _spawn(_run_one(msg, req_key), req_key=req_key)
+
+        if inflight_tasks:
+            await asyncio.gather(*list(inflight_tasks), return_exceptions=True)
     finally:
+        for task in list(inflight_tasks):
+            if not task.done():
+                task.cancel()
+        if inflight_tasks:
+            await asyncio.gather(*list(inflight_tasks), return_exceptions=True)
+        sys.stdout = orig_stdout
         await server.shutdown()
