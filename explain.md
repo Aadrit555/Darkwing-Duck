@@ -5,7 +5,7 @@
 **Distribution:** `darkwing-duck`  
 **Python package:** `darkwing_duck` (`src/darkwing_duck/`)  
 **CLI command:** `darkwing-duck` (`report`, `doctor`)  
-**Runtime dependencies:** `websockets>=13,<18` (plus Python 3.10+ standard library)  
+**Runtime dependencies:** `websockets>=13,<18`, `certifi>=2024.0` (plus Python 3.10+ standard library)  
 **License:** MIT
 
 ---
@@ -188,5 +188,5 @@ Darkwing-Duck/
 
 ## 11. Testing & verification
 
-- **Unit suite (`tests/unit/`, 53 tests):** Tests pure-Python policy, classification, audit logging, CLI `report` & `doctor`, `LaunchConfig`, CDP protocol framing, `EventDispatcher`, multiplexed `CDPConnection` + loopback `WebsocketsAsyncTransport`, `BrowserProcessManager`, `TargetManager`, `NetworkMonitor`, `AsyncMouse`/`AsyncKeyboard`, `AsyncLocator`, `NavigationController`, `AsyncBrowser`, and `Browser` sync portal.
+- **Unit suite (`tests/unit/`, 54 tests):** Tests pure-Python policy, classification, audit logging, CLI `report` & `doctor`, `LaunchConfig`, CDP protocol framing, `EventDispatcher`, multiplexed `CDPConnection` + loopback `WebsocketsAsyncTransport`, `BrowserProcessManager`, `TargetManager`, `NetworkMonitor`, `AsyncMouse`/`AsyncKeyboard`, `AsyncLocator`, `NavigationController`, `AsyncBrowser`, and `Browser` sync portal.
 - **Integration suite (`tests/integration/`, 2 tests):** Uses local `ThreadingHTTPServer` (`tests/fixtures/http_server.py`) and real headless Chrome (`Chrome/158.0.8127.38` on the development host) to verify `Browser.launch` & `AsyncBrowser.launch`, temp/persistent profile management, navigation, redirects, BFCache history moves, DOM inspection, form controls, physical mouse/keyboard events, context storage isolation, policy enforcement, and CLI reporting.

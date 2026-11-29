@@ -15,7 +15,7 @@ Deterministic, diagnosable, and built without Playwright, Selenium, or Puppeteer
 
 [![Python 3.10+](https://img.shields.io/badge/python-%3E%3D3.10-blue?logo=python&logoColor=white)](https://www.python.org/)&nbsp;&nbsp;&nbsp;&nbsp;
 [![Transport: Native CDP](https://img.shields.io/badge/protocol-Native%20CDP-4285F4?logo=googlechrome&logoColor=white)](https://chromedevtools.github.io/devtools-protocol/)&nbsp;&nbsp;&nbsp;&nbsp;
-[![Tests: 55 passing](https://img.shields.io/badge/tests-55%20passing-brightgreen)](./tests)&nbsp;&nbsp;&nbsp;&nbsp;
+[![Tests: 56 passing](https://img.shields.io/badge/tests-56%20passing-brightgreen)](./tests)&nbsp;&nbsp;&nbsp;&nbsp;
 [![Architecture: explain.md](https://img.shields.io/badge/docs-explain.md-blue)](./explain.md)&nbsp;&nbsp;&nbsp;&nbsp;
 [![License: MIT](https://img.shields.io/badge/license-MIT-green)](./LICENSE)
 
@@ -45,7 +45,7 @@ Darkwing-Duck owns its entire browser automation stack in Python:
 > `Fetch.enable` intercepts `resourceType="Document"` navigation requests (top-level
 > navigations, redirects, iframes, and link clicks), while `Network.enable` monitors all
 > network activity (`Document` plus scripts, stylesheets, images, XHR/Fetch).
-> The only runtime package dependency is `websockets>=13,<18`.
+> Runtime package dependencies are minimal: `websockets>=13,<18` and `certifi>=2024.0`.
 
 &nbsp;
 
@@ -181,7 +181,7 @@ mypy src examples/sync_example.py examples/async_example.py
 python -m build
 ```
 
-- **Unit tests (`tests/unit/`, 53 tests):** Mock-transport and pure-Python tests covering CDP framing, session multiplexing, timeouts, disconnects, Chromium discovery, `LaunchConfig`, `NetworkMonitor`, DOM/locators, mouse/keyboard input, navigation lifecycle, policy engine, audit log, and CLI.
+- **Unit tests (`tests/unit/`, 54 tests):** Mock-transport and pure-Python tests covering CDP framing, session multiplexing, timeouts, disconnects, Chromium discovery, `LaunchConfig`, `NetworkMonitor`, DOM/locators, mouse/keyboard input, navigation lifecycle, policy engine, audit log, and CLI.
 - **Integration tests (`tests/integration/`, 2 end-to-end tests):** Launch real headless Chrome against a local `ThreadingHTTPServer` (`tests/fixtures/http_server.py`) verifying sync & async navigation, redirects, BFCache `go_back()`/`go_forward()`, DOM selection, form controls, physical mouse/keyboard input, context isolation, policy exceptions, temp/persistent profile cleanup, and CLI reporting.
 
 ## License & feedback
