@@ -73,3 +73,22 @@ def test_cli_module_entrypoint_and_script(tmp_path: Path) -> None:
     )
     assert ver.returncode == 0
     assert "0.1.0" in ver.stdout
+
+
+def test_cli_doctor_reports_found_and_missing_executable(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    fake_exe = tmp_path / "chromium"
+    fake_exe.write_text("bin", encoding="utf-8")
+
+    ok_code = main(["doctor", "--executable-path", str(fake_exe)])
+    assert ok_code == 0
+    ok_payload = json.loads(capsys.readouterr().out)
+    assert ok_payload["status"] == "ok"
+    assert ok_payload["chromium_executable"] == str(fake_exe)
+
+    bad_code = main(["doctor", "--executable-path", str(tmp_path / "nope")])
+    assert bad_code == 1
+    bad_payload = json.loads(capsys.readouterr().out)
+    assert bad_payload["status"] == "missing_chromium"
+    assert bad_payload["error"] is not None
