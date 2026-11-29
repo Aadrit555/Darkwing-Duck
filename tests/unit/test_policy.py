@@ -195,3 +195,21 @@ def test_policy_per_host_pacing(tmp_path: Path) -> None:
     assert elapsed_same_host >= 0.22
     assert policy.audit.summary()["total_events"] == 3
     assert audit_file.exists()
+
+
+def test_policy_robots_https_uses_certifi_context(monkeypatch: pytest.MonkeyPatch) -> None:
+    seen_contexts: list[Any] = []
+
+    def fake_urlopen(
+        req: urllib.request.Request,
+        timeout: float = 5.0,
+        context: Any = None,
+    ) -> _FakeHTTPResponse:
+        seen_contexts.append(context)
+        return _FakeHTTPResponse(b"User-agent: *\nAllow: /\n")
+
+    monkeypatch.setattr(urllib.request, "urlopen", fake_urlopen)
+    policy = Policy(respect_robots=True, requests_per_second=100.0)
+    policy.before_navigation("https://secure.example.com/")
+    assert len(seen_contexts) == 1
+    assert seen_contexts[0] is not None

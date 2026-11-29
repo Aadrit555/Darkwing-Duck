@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import math
+import ssl
 import threading
 import time
 import urllib.error
@@ -10,9 +11,11 @@ import urllib.request
 from collections.abc import Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import NoReturn
+from typing import Any, NoReturn
 from urllib.parse import urlsplit
 from urllib.robotparser import RobotFileParser
+
+import certifi
 
 from .audit import AuditLog, origin_from_url
 from .exceptions import (
@@ -25,6 +28,16 @@ from .exceptions import (
 
 _SUPPORTED_SCHEMES = frozenset({"http", "https"})
 _ROBOTS_ERROR_MODES = frozenset({"deny", "allow"})
+
+
+def _open_robots_url(request: urllib.request.Request, timeout: float) -> Any:
+    if request.full_url.startswith("https://"):
+        ctx = ssl.create_default_context(cafile=certifi.where())
+        try:
+            return urllib.request.urlopen(request, timeout=timeout, context=ctx)
+        except TypeError:
+            return urllib.request.urlopen(request, timeout=timeout)
+    return urllib.request.urlopen(request, timeout=timeout)
 
 
 def _validate_positive_float(value: float, name: str) -> float:
@@ -220,7 +233,7 @@ class Policy:
             headers={"User-Agent": self.user_agent},
         )
         try:
-            with urllib.request.urlopen(request, timeout=self.robots_timeout_seconds) as resp:
+            with _open_robots_url(request, self.robots_timeout_seconds) as resp:
                 status = getattr(resp, "status", 200)
                 if status == 404:
                     return None, True

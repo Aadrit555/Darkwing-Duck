@@ -24,6 +24,7 @@ classifiers = [
     "Topic :: Software Development :: Testing",
 ]
 dependencies = [
+    "certifi>=2024.0",
     "websockets>=13,<18",
 ]
 
