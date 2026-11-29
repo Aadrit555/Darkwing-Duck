@@ -3,8 +3,10 @@
 from __future__ import annotations
 
 import argparse
+import asyncio
 import importlib.metadata
 import json
+import os
 import platform
 import sys
 from collections.abc import Sequence
@@ -14,6 +16,7 @@ from . import __version__
 from .audit import summarize_audit_file
 from .browser.launcher import find_chromium_executable
 from .exceptions import BrowserLaunchError
+from .mcp_server import DarkwingMCPServer, run_stdio_server
 
 
 def _build_parser() -> argparse.ArgumentParser:
@@ -46,6 +49,42 @@ def _build_parser() -> argparse.ArgumentParser:
         type=Path,
         default=None,
         help="Optional explicit Chromium/Chrome executable path to verify.",
+    )
+    mcp_parser = subparsers.add_parser(
+        "mcp",
+        help="Run the policy-enforcing Darkwing-Duck MCP server over stdio.",
+    )
+    mcp_parser.add_argument(
+        "--allowed-host",
+        action="append",
+        default=None,
+        help=(
+            "Lock allowed domain/host (repeatable). Defaults to DARKWING_ALLOWED_HOSTS "
+            "env var if set; otherwise unlocked."
+        ),
+    )
+    mcp_parser.add_argument(
+        "--no-robots",
+        action="store_true",
+        help="Disable robots.txt checks by default when launching browsers.",
+    )
+    mcp_parser.add_argument(
+        "--rps",
+        type=float,
+        default=0.5,
+        help="Default per-host rate limit in requests per second (default: 0.5).",
+    )
+    mcp_parser.add_argument(
+        "--audit-path",
+        type=Path,
+        default=None,
+        help="Default JSON Lines audit log file path (or DARKWING_AUDIT_PATH).",
+    )
+    mcp_parser.add_argument(
+        "--executable-path",
+        type=Path,
+        default=None,
+        help="Optional default Chromium/Chrome executable path.",
     )
     return parser
 
@@ -88,6 +127,29 @@ def main(argv: Sequence[str] | None = None) -> int:
         }
         print(json.dumps(diagnostics, indent=2))
         return 0 if exe_path is not None else 1
+
+    if args.command == "mcp":
+        raw_hosts: list[str] | None = args.allowed_host
+        if raw_hosts is None:
+            env_hosts = os.environ.get("DARKWING_ALLOWED_HOSTS", "").strip()
+            if env_hosts:
+                raw_hosts = [h.strip() for h in env_hosts.split(",") if h.strip()]
+
+        audit_path: Path | str | None = args.audit_path
+        if audit_path is None:
+            env_audit = os.environ.get("DARKWING_AUDIT_PATH", "").strip()
+            if env_audit:
+                audit_path = env_audit
+
+        server = DarkwingMCPServer(
+            locked_allowed_hosts=raw_hosts,
+            default_respect_robots=not args.no_robots,
+            default_requests_per_second=args.rps,
+            default_audit_path=audit_path,
+            default_executable_path=args.executable_path,
+        )
+        asyncio.run(run_stdio_server(server))
+        return 0
 
     return 1  # pragma: no cover
 
