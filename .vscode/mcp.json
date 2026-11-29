@@ -1,0 +1,9 @@
+{
+  "servers": {
+    "darkwing-duck": {
+      "type": "stdio",
+      "command": "uv",
+      "args": ["run", "--no-sync", "darkwing-duck", "mcp"]
+    }
+  }
+}

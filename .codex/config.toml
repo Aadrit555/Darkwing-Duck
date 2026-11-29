@@ -1,0 +1,4 @@
+[mcp_servers.darkwing-duck]
+command = "uv"
+args = ["run", "--no-sync", "darkwing-duck", "mcp"]
+startup_timeout_sec = 20
