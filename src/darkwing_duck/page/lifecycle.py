@@ -40,7 +40,7 @@ class PageLifecycle:
         self._load_waiters: list[asyncio.Future[None]] = []
         self._fail_waiters: list[asyncio.Future[str]] = []
 
-        self._session.on("Page.domContentLoadedEventFired", self._on_dom_content_loaded)
+        self._session.on("Page.domContentEventFired", self._on_dom_content_loaded)
         self._session.on("Page.loadEventFired", self._on_load_event_fired)
         self._session.on("Page.frameStartedLoading", self._on_frame_started_loading)
         self._session.on("Page.frameStoppedLoading", self._on_frame_stopped_loading)
@@ -177,6 +177,10 @@ class PageLifecycle:
         self.frames[fid] = info
         self._events.emit("framenavigated", info)
 
+        if params.get("type") == "BackForwardCacheRestore" and fid == self.main_frame_id:
+            self._on_dom_content_loaded(params)
+            self._on_load_event_fired(params)
+
     def _on_frame_attached(self, params: dict[str, Any]) -> None:
         fid = params.get("frameId")
         parent_id = params.get("parentFrameId")
@@ -223,7 +227,7 @@ class PageLifecycle:
             info.execution_context_id = None
 
     def close(self) -> None:
-        self._session.off("Page.domContentLoadedEventFired", self._on_dom_content_loaded)
+        self._session.off("Page.domContentEventFired", self._on_dom_content_loaded)
         self._session.off("Page.loadEventFired", self._on_load_event_fired)
         self._session.off("Page.frameStartedLoading", self._on_frame_started_loading)
         self._session.off("Page.frameStoppedLoading", self._on_frame_stopped_loading)

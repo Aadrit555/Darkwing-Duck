@@ -60,8 +60,6 @@ class AsyncBrowserContext:
         target_id = await self._targets.create_target(
             "about:blank",
             browser_context_id=self._context_id,
-            width=self._config.viewport_width,
-            height=self._config.viewport_height,
         )
         session = await self._targets.attach_to_target(target_id)
         page = AsyncPage(

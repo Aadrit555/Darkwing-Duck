@@ -120,6 +120,7 @@ class TargetManager:
         url: str = "about:blank",
         *,
         browser_context_id: str | None = None,
+        new_window: bool = False,
         width: int | None = None,
         height: int | None = None,
     ) -> str:
@@ -127,10 +128,12 @@ class TargetManager:
         params: dict[str, Any] = {"url": url}
         if browser_context_id is not None:
             params["browserContextId"] = browser_context_id
-        if width is not None:
-            params["width"] = width
-        if height is not None:
-            params["height"] = height
+        if new_window:
+            params["newWindow"] = True
+            if width is not None:
+                params["width"] = width
+            if height is not None:
+                params["height"] = height
         res = await self._conn.send("Target.createTarget", params)
         target_id = str(res["targetId"])
         if target_id not in self._targets:

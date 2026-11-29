@@ -163,7 +163,7 @@ class _FakePageTransport:
                 }
             )
             self._push(
-                {"method": "Page.domContentLoadedEventFired", "sessionId": sid, "params": {}}
+                {"method": "Page.domContentEventFired", "sessionId": sid, "params": {}}
             )
             self._push({"method": "Page.loadEventFired", "sessionId": sid, "params": {}})
             return

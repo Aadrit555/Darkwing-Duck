@@ -46,24 +46,23 @@ function(values) {
         throw new Error("Element is not a connected <select>");
     }
     const targets = Array.isArray(values) ? values.map(String) : [String(values)];
-    const selected = [];
+    let pickedSingle = false;
     for (const opt of Array.from(this.options)) {
         const label = (opt.textContent || "").trim();
         const match = targets.includes(opt.value) || targets.includes(label);
         if (this.multiple) {
             opt.selected = match;
-        } else if (match && selected.length === 0) {
+        } else if (match && !pickedSingle) {
             opt.selected = true;
-        } else if (!this.multiple) {
-            opt.selected = false;
+            pickedSingle = true;
         }
-        if (opt.selected) {
-            selected.push(opt.value);
-        }
+    }
+    if (!this.multiple && !pickedSingle) {
+        this.selectedIndex = -1;
     }
     this.dispatchEvent(new Event("input", { bubbles: true }));
     this.dispatchEvent(new Event("change", { bubbles: true }));
-    return selected;
+    return Array.from(this.selectedOptions).map((opt) => opt.value);
 }
 """
 
