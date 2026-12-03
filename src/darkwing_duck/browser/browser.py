@@ -102,6 +102,8 @@ class AsyncBrowser:
                 proc_mgr.ws_url,
                 open_timeout=resolved_config.startup_timeout_seconds,
                 default_timeout=resolved_config.command_timeout_seconds,
+                max_pending_commands=resolved_config.max_pending_commands,
+                max_event_listeners=resolved_config.max_event_listeners,
             )
             targets = TargetManager(conn)
             await targets.enable()
@@ -138,6 +140,8 @@ class AsyncBrowser:
             open_timeout=resolved_config.startup_timeout_seconds,
             default_timeout=resolved_config.command_timeout_seconds,
             transport=transport,
+            max_pending_commands=resolved_config.max_pending_commands,
+            max_event_listeners=resolved_config.max_event_listeners,
         )
         try:
             targets = TargetManager(conn)

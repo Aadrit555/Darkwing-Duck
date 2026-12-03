@@ -15,7 +15,12 @@ from darkwing_duck.cdp.protocol import (
     decode_message,
     encode_command,
 )
-from darkwing_duck.exceptions import CDPError, ConnectionClosedError, DarkwingTimeoutError
+from darkwing_duck.exceptions import (
+    CDPError,
+    ConnectionClosedError,
+    DarkwingTimeoutError,
+    ResourceLimitError,
+)
 
 
 def test_request_id_generator_and_command_encoding() -> None:
@@ -76,7 +81,14 @@ def test_decode_response_error_and_event_messages() -> None:
     assert ev.params == {"timestamp": 123.4}
     assert ev.session_id == "s1"
 
-    for bad in ("not-json", "[]", '{"id": true}', '{"unknown": 1}'):
+    for bad in (
+        "not-json",
+        "[]",
+        '{"id": true}',
+        '{"id": null}',
+        '{"unknown": 1}',
+        '{"id": 1, "sessionId": 123}',
+    ):
         with pytest.raises(CDPError):
             decode_message(bad)
 
@@ -129,3 +141,23 @@ async def test_event_dispatcher_sync_async_once_and_wait_for() -> None:
     await dispatcher.close()
     with pytest.raises(ConnectionClosedError):
         await pending
+
+
+async def test_event_dispatcher_enforces_max_listeners() -> None:
+    dispatcher = EventDispatcher(max_listeners=2)
+    dispatcher.on("a", lambda _: None)
+    dispatcher.once("b", lambda _: None)
+    with pytest.raises(ResourceLimitError, match="Event listener limit"):
+        dispatcher.on("c", lambda _: None)
+    with pytest.raises(ResourceLimitError, match="Event listener limit"):
+        dispatcher.once("c", lambda _: None)
+
+    waiter_dispatcher = EventDispatcher(max_listeners=1)
+    w1 = asyncio.create_task(waiter_dispatcher.wait_for("ev", timeout=1.0))
+    await asyncio.sleep(0)
+    with pytest.raises(ResourceLimitError, match="Event waiter limit"):
+        await waiter_dispatcher.wait_for("ev2", timeout=1.0)
+    await waiter_dispatcher.close()
+    await dispatcher.close()
+    with pytest.raises(ConnectionClosedError):
+        await w1

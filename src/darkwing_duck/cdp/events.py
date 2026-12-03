@@ -10,7 +10,7 @@ from collections.abc import Callable
 from dataclasses import dataclass
 from typing import Any
 
-from ..exceptions import ConnectionClosedError, DarkwingTimeoutError
+from ..exceptions import ConnectionClosedError, DarkwingTimeoutError, ResourceLimitError
 
 EventHandler = Callable[[Any], Any]
 
@@ -24,19 +24,36 @@ class _Waiter:
 class EventDispatcher:
     """Supports synchronous/asynchronous callbacks and awaitable one-shot event waiters."""
 
-    def __init__(self) -> None:
+    def __init__(self, *, max_listeners: int = 256) -> None:
+        if max_listeners < 1:
+            raise ValueError("max_listeners must be >= 1")
+        self._max_listeners = max_listeners
         self._listeners: dict[str, list[tuple[EventHandler, bool]]] = defaultdict(list)
         self._waiters: dict[str, list[_Waiter]] = defaultdict(list)
         self._tasks: set[asyncio.Task[Any]] = set()
         self._closed = False
 
+    def _listener_count(self) -> int:
+        return sum(len(entries) for entries in self._listeners.values())
+
+    def _waiter_count(self) -> int:
+        return sum(len(waiters) for waiters in self._waiters.values())
+
     def on(self, event: str, handler: EventHandler) -> EventHandler:
         """Register a persistent callback for event name (or '*' wildcard)."""
+        if self._listener_count() >= self._max_listeners:
+            raise ResourceLimitError(
+                f"Event listener limit exceeded (max_event_listeners={self._max_listeners})"
+            )
         self._listeners[event].append((handler, False))
         return handler
 
     def once(self, event: str, handler: EventHandler) -> EventHandler:
         """Register a callback invoked at most once for the next matching event."""
+        if self._listener_count() >= self._max_listeners:
+            raise ResourceLimitError(
+                f"Event listener limit exceeded (max_event_listeners={self._max_listeners})"
+            )
         self._listeners[event].append((handler, True))
         return handler
 
@@ -59,6 +76,10 @@ class EventDispatcher:
         """Wait until event fires and satisfies optional predicate."""
         if self._closed:
             raise ConnectionClosedError("Event dispatcher is closed")
+        if self._waiter_count() >= self._max_listeners:
+            raise ResourceLimitError(
+                f"Event waiter limit exceeded (max_event_listeners={self._max_listeners})"
+            )
         loop = asyncio.get_running_loop()
         future: asyncio.Future[Any] = loop.create_future()
         waiter = _Waiter(future=future, predicate=predicate)

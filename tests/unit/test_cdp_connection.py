@@ -10,7 +10,12 @@ import pytest
 from websockets.asyncio.server import ServerConnection, serve
 
 from darkwing_duck.cdp import CDPConnection, WebsocketsAsyncTransport
-from darkwing_duck.exceptions import CDPError, ConnectionClosedError, DarkwingTimeoutError
+from darkwing_duck.exceptions import (
+    CDPError,
+    ConnectionClosedError,
+    DarkwingTimeoutError,
+    ResourceLimitError,
+)
 
 
 class _InMemoryTransport:
@@ -163,3 +168,49 @@ async def test_websockets_async_transport_loopback(monkeypatch: pytest.MonkeyPat
             assert await waiter == {"ok": True}
         finally:
             await conn.close()
+
+
+async def test_connection_enforces_pending_listener_limits_and_survives_malformed_frames() -> None:
+    transport = _InMemoryTransport()
+    conn = CDPConnection(
+        transport,
+        default_timeout=1.0,
+        max_pending_commands=2,
+        max_event_listeners=2,
+    )
+    conn.start()
+
+    # Listener limit enforced on root connection and child sessions
+    conn.on("a", lambda _: None)
+    conn.on("b", lambda _: None)
+    with pytest.raises(ResourceLimitError, match="Event listener limit"):
+        conn.on("c", lambda _: None)
+
+    sess = conn.create_session("S-LIM")
+    sess.on("x", lambda _: None)
+    sess.on("y", lambda _: None)
+    with pytest.raises(ResourceLimitError, match="Event listener limit"):
+        sess.on("z", lambda _: None)
+
+    # Pending command limit enforced
+    t1 = asyncio.create_task(conn.send("Page.navigate"))
+    t2 = asyncio.create_task(conn.send("Page.reload"))
+    await asyncio.sleep(0)
+    assert conn.pending_command_count == 2
+    with pytest.raises(ResourceLimitError, match="Pending CDP command limit"):
+        await conn.send("DOM.getDocument")
+
+    # Malformed / missing-id frames do not disrupt valid pending responses
+    transport._incoming.put_nowait("{not-json")
+    transport._incoming.put_nowait(json.dumps({"id": None, "result": {}}))
+    transport._incoming.put_nowait(json.dumps({"unknown": True}))
+    await asyncio.sleep(0.02)
+    assert conn.malformed_frame_count == 3
+
+    for item in transport.sent:
+        transport.push({"id": item["id"], "result": {"ok": True}})
+
+    assert await t1 == {"ok": True}
+    assert await t2 == {"ok": True}
+    assert conn.pending_command_count == 0
+    await conn.close()

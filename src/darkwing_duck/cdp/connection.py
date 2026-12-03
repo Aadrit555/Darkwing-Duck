@@ -8,7 +8,12 @@ from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from typing import Any
 
-from ..exceptions import CDPError, ConnectionClosedError, DarkwingTimeoutError
+from ..exceptions import (
+    CDPError,
+    ConnectionClosedError,
+    DarkwingTimeoutError,
+    ResourceLimitError,
+)
 from .events import EventDispatcher, EventHandler
 from .protocol import (
     CDPEventMessage,
@@ -30,10 +35,16 @@ class _PendingCommand:
 class CDPSession:
     """Target-scoped CDP session multiplexed over a parent CDPConnection."""
 
-    def __init__(self, connection: CDPConnection, session_id: str) -> None:
+    def __init__(
+        self,
+        connection: CDPConnection,
+        session_id: str,
+        *,
+        max_event_listeners: int = 256,
+    ) -> None:
         self._connection = connection
         self.session_id = session_id
-        self._events = EventDispatcher()
+        self._events = EventDispatcher(max_listeners=max_event_listeners)
         self._closed = False
 
     @property
@@ -94,16 +105,33 @@ class CDPConnection:
         transport: WebSocketTransport,
         *,
         default_timeout: float | None = 30.0,
+        max_pending_commands: int = 256,
+        max_event_listeners: int = 256,
     ) -> None:
+        if max_pending_commands < 1:
+            raise ValueError("max_pending_commands must be >= 1")
+        if max_event_listeners < 1:
+            raise ValueError("max_event_listeners must be >= 1")
         self._transport = transport
         self._default_timeout: float | None = default_timeout
+        self._max_pending_commands = max_pending_commands
+        self._max_event_listeners = max_event_listeners
         self._id_gen = RequestIdGenerator()
         self._send_lock = asyncio.Lock()
         self._pending: dict[int, _PendingCommand] = {}
         self._sessions: dict[str, CDPSession] = {}
-        self._events = EventDispatcher()
+        self._events = EventDispatcher(max_listeners=max_event_listeners)
+        self._malformed_frame_count = 0
         self._closed = False
         self._reader_task: asyncio.Task[None] | None = None
+
+    @property
+    def malformed_frame_count(self) -> int:
+        return self._malformed_frame_count
+
+    @property
+    def pending_command_count(self) -> int:
+        return len(self._pending)
 
     @classmethod
     async def connect(
@@ -113,6 +141,8 @@ class CDPConnection:
         open_timeout: float = 10.0,
         default_timeout: float | None = 30.0,
         transport: WebSocketTransport | None = None,
+        max_pending_commands: int = 256,
+        max_event_listeners: int = 256,
     ) -> CDPConnection:
         """Open a CDP connection and start its background frame reader loop."""
         ws_transport = (
@@ -120,7 +150,12 @@ class CDPConnection:
             if transport is not None
             else await WebsocketsAsyncTransport.connect(ws_url, open_timeout=open_timeout)
         )
-        conn = cls(ws_transport, default_timeout=default_timeout)
+        conn = cls(
+            ws_transport,
+            default_timeout=default_timeout,
+            max_pending_commands=max_pending_commands,
+            max_event_listeners=max_event_listeners,
+        )
         conn.start()
         return conn
 
@@ -159,7 +194,7 @@ class CDPConnection:
         existing = self._sessions.get(session_id)
         if existing is not None:
             return existing
-        session = CDPSession(self, session_id)
+        session = CDPSession(self, session_id, max_event_listeners=self._max_event_listeners)
         self._sessions[session_id] = session
         return session
 
@@ -194,6 +229,11 @@ class CDPConnection:
         """Send a CDP command and await its correlated result."""
         if self.is_closed:
             raise ConnectionClosedError("CDP connection is closed")
+        if len(self._pending) >= self._max_pending_commands:
+            raise ResourceLimitError(
+                "Pending CDP command limit exceeded "
+                f"(max_pending_commands={self._max_pending_commands})"
+            )
 
         self.start()
         cmd_id = self._id_gen.next_id()
@@ -239,6 +279,7 @@ class CDPConnection:
                 try:
                     msg = decode_message(raw)
                 except CDPError:
+                    self._malformed_frame_count += 1
                     continue
                 if isinstance(msg, CDPResponseMessage):
                     self._handle_response(msg)

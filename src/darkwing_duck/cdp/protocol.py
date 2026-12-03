@@ -83,8 +83,13 @@ def decode_message(raw: str | bytes) -> CDPResponseMessage | CDPEventMessage:
     if not isinstance(parsed, dict):
         raise CDPError("CDP message frame must be a JSON object")
 
-    raw_session_id = parsed.get("sessionId")
-    session_id = raw_session_id if isinstance(raw_session_id, str) else None
+    if "sessionId" in parsed and parsed["sessionId"] is not None:
+        raw_session_id = parsed["sessionId"]
+        if not isinstance(raw_session_id, str) or not raw_session_id:
+            raise CDPError("CDP sessionId must be a non-empty string")
+        session_id: str | None = raw_session_id
+    else:
+        session_id = None
 
     if "id" in parsed:
         cmd_id = parsed["id"]
