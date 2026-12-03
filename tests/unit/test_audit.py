@@ -6,7 +6,16 @@ import json
 import threading
 from pathlib import Path
 
-from darkwing_duck.audit import AuditLog, origin_from_url, summarize_audit_file
+import pytest
+
+from darkwing_duck.audit import (
+    AUDIT_SCHEMA_VERSION,
+    AuditLog,
+    origin_from_url,
+    summarize_audit_file,
+)
+from darkwing_duck.exceptions import AuditWriteError
+from darkwing_duck.security import REDACTED, Redactor
 
 
 def test_origin_from_url_strips_sensitive_components() -> None:
@@ -133,3 +142,59 @@ def test_summarize_audit_file_skips_malformed_and_builds_recommendations(tmp_pat
     assert "allowed_hosts" in recs_text
     assert "Retry-After" in recs_text
     assert "Challenge" in recs_text
+
+
+def test_audit_schema_v1_filtering_redaction_and_fail_closed_write(tmp_path: Path) -> None:
+    redactor = Redactor()
+    redactor.register_secret("top-secret-pw")
+    log_path = tmp_path / "v1.jsonl"
+    audit = AuditLog(log_path, run_id="run_test_1", redactor=redactor, max_events=5)
+
+    entry = audit.record(
+        "tool_call",
+        origin="https://user:pass@example.com/path?token=abc",
+        verdict="allowed",
+        source="mcp",
+        tool="dom_fill",
+        action="fill_ordinary",
+        session_id="S1",
+        target_id="T1",
+        reason_codes=["ACTION_PERMITTED"],
+        outcome="success",
+        duration_ms=12.3456,
+        detail="filled value top-secret-pw",
+    )
+    assert entry["schema_version"] == AUDIT_SCHEMA_VERSION
+    assert entry["run_id"] == "run_test_1"
+    assert entry["origin"] == "https://example.com"
+    assert "top-secret-pw" not in entry["detail"]
+    assert REDACTED in entry["detail"]
+    assert entry["redacted"] is True
+    assert entry["duration_ms"] == 12.346
+
+    audit.record(
+        "tool_call",
+        origin="https://other.example.com",
+        verdict="host_not_allowed",
+        action="navigate",
+        session_id="S2",
+        error_code="HOST_NOT_ALLOWED",
+    )
+    assert len(audit.events(session_id="S1", action="fill_ordinary")) == 1
+    assert len(audit.events(verdict="host_not_allowed")) == 1
+
+    exported = tmp_path / "export.jsonl"
+    assert audit.export_jsonl(exported, verdict="allowed") == 1
+    assert len(exported.read_text(encoding="utf-8").strip().splitlines()) == 1
+
+    # Fail closed on unwritable path (directory cannot be opened as a file)
+    bad_dir = tmp_path / "not_a_file"
+    bad_dir.mkdir()
+    strict_audit = AuditLog(bad_dir, fail_on_write_error=True)
+    with pytest.raises(AuditWriteError):
+        strict_audit.record("navigation_allowed", origin="https://example.com", verdict="allowed")
+
+    degraded = AuditLog(bad_dir, fail_on_write_error=False)
+    degraded.record("navigation_allowed", origin="https://example.com", verdict="allowed")
+    assert degraded.write_errors == 1
+    assert degraded.summary()["write_errors"] == 1
