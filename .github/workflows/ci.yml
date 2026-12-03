@@ -1,0 +1,87 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  unit-lint-type:
+    name: ${{ matrix.os }} / py${{ matrix.python-version }}
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest, macos-latest]
+        python-version: ["3.10", "3.11", "3.12", "3.13"]
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python-version }}
+
+      - name: Install package and dev dependencies
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install -e ".[dev]"
+
+      - name: Lint with ruff
+        run: ruff check src tests examples
+
+      - name: Type-check with mypy
+        run: mypy src examples/sync_example.py examples/async_example.py
+
+      - name: Run unit and core policy security tests
+        run: pytest -q tests/unit tests/security/test_policy_and_mcp_security.py
+
+  chromium-e2e-and-build:
+    name: Chromium E2E & Build (${{ matrix.os }})
+    needs: unit-lint-type
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+
+      - name: Setup Chrome on Ubuntu
+        if: runner.os == 'Linux'
+        uses: browser-actions/setup-chrome@v1
+
+      - name: Install package, dev, and build tools
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install -e ".[dev]" build
+
+      - name: Verify Chromium detection
+        run: darkwing-duck doctor
+
+      - name: Run Chromium security and integration E2E tests
+        run: pytest -v tests/security tests/integration
+
+      - name: Build sdist and wheel
+        run: python -m build
+
+      - name: Smoke-test isolated wheel install
+        shell: bash
+        run: |
+          python -m venv .smoke-venv
+          if [ "${{ runner.os }}" = "Windows" ]; then
+            .smoke-venv/Scripts/python.exe -m pip install dist/*.whl
+            .smoke-venv/Scripts/darkwing-duck.exe --version
+            .smoke-venv/Scripts/python.exe -c "import darkwing_duck; print(darkwing_duck.__version__)"
+          else
+            .smoke-venv/bin/python -m pip install dist/*.whl
+            .smoke-venv/bin/darkwing-duck --version
+            .smoke-venv/bin/python -c "import darkwing_duck; print(darkwing_duck.__version__)"
+          fi
