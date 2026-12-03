@@ -48,7 +48,11 @@ def test_exception_inheritance() -> None:
         assert err.origin == "https://example.com"
         assert err.error_code
 
-    custom = PolicyViolation("custom denial", origin="https://example.com", reason_code="CUSTOM_DENY")
+    custom = PolicyViolation(
+        "custom denial",
+        origin="https://example.com",
+        reason_code="CUSTOM_DENY",
+    )
     assert custom.error_code == "CUSTOM_DENY"
 
     for exc_cls in (AccessDenied, RateLimited, ChallengeEncountered, ServerFailure):
