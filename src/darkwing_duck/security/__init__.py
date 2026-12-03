@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from .egress_proxy import EgressAllowlistProxy
 from .network_rules import (
     DestinationCheck,
     HostRule,
@@ -43,6 +44,7 @@ __all__ = [
     "ApprovalHandler",
     "ApprovalRequest",
     "DestinationCheck",
+    "EgressAllowlistProxy",
     "HostRule",
     "PermissionLevel",
     "PolicyProfile",

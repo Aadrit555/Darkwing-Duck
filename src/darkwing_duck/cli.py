@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import contextlib
 import importlib.metadata
 import json
 import os
@@ -19,6 +20,8 @@ from .browser.launcher import find_chromium_executable
 from .exceptions import BrowserLaunchError
 from .mcp_server import DarkwingMCPServer, run_stdio_server
 from .mcp_setup import CLIENT_NAMES, configure_mcp_clients
+from .policy import Policy
+from .security.egress_proxy import EgressAllowlistProxy
 from .security.permissions import (
     ALL_POLICY_PROFILES,
     ActionCategory,
@@ -185,6 +188,38 @@ def _build_parser() -> argparse.ArgumentParser:
         default=None,
         help="Override user home directory.",
     )
+    proxy_parser = subparsers.add_parser(
+        "proxy",
+        help="Run a local allowlisting HTTP/CONNECT egress proxy for Chromium.",
+    )
+    proxy_parser.add_argument(
+        "--allowed-host",
+        action="append",
+        required=True,
+        help="Permitted destination host pattern (repeatable).",
+    )
+    proxy_parser.add_argument(
+        "--host",
+        default="127.0.0.1",
+        help="Local listen host (default: 127.0.0.1).",
+    )
+    proxy_parser.add_argument(
+        "--port",
+        type=int,
+        default=0,
+        help="Local listen port (default: ephemeral 0).",
+    )
+    proxy_parser.add_argument(
+        "--allow-private-network",
+        action="store_true",
+        help="Explicitly allow private/loopback targets when listed in --allowed-host.",
+    )
+    proxy_parser.add_argument(
+        "--audit-path",
+        type=Path,
+        default=None,
+        help="Optional JSON Lines audit log file path.",
+    )
     return parser
 
 
@@ -296,6 +331,30 @@ def main(argv: Sequence[str] | None = None) -> int:
                 indent=2,
             )
         )
+        return 0
+
+    if args.command == "proxy":
+        proxy_policy = Policy(
+            profile="restricted",
+            allowed_hosts=args.allowed_host,
+            allow_private_networks=bool(args.allow_private_network),
+            audit_path=args.audit_path,
+        )
+
+        async def _serve_proxy() -> None:
+            proxy = EgressAllowlistProxy(proxy_policy, host=args.host, port=args.port)
+            proxy_url = await proxy.start()
+            print(json.dumps({"proxy_url": proxy_url, "allowed_hosts": args.allowed_host}))
+            sys.stdout.flush()
+            try:
+                await asyncio.Event().wait()
+            except (KeyboardInterrupt, asyncio.CancelledError):
+                pass
+            finally:
+                await proxy.stop()
+
+        with contextlib.suppress(KeyboardInterrupt):
+            asyncio.run(_serve_proxy())
         return 0
 
     return 1  # pragma: no cover
