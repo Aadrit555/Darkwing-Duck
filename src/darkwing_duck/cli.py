@@ -11,6 +11,7 @@ import platform
 import sys
 from collections.abc import Sequence
 from pathlib import Path
+from typing import cast
 
 from . import __version__
 from .audit import summarize_audit_file
@@ -18,6 +19,12 @@ from .browser.launcher import find_chromium_executable
 from .exceptions import BrowserLaunchError
 from .mcp_server import DarkwingMCPServer, run_stdio_server
 from .mcp_setup import CLIENT_NAMES, configure_mcp_clients
+from .security.permissions import (
+    ALL_POLICY_PROFILES,
+    ActionCategory,
+    PermissionLevel,
+    PolicyProfile,
+)
 
 
 def _build_parser() -> argparse.ArgumentParser:
@@ -86,6 +93,51 @@ def _build_parser() -> argparse.ArgumentParser:
         type=Path,
         default=None,
         help="Optional default Chromium/Chrome executable path.",
+    )
+    mcp_parser.add_argument(
+        "--profile",
+        choices=list(ALL_POLICY_PROFILES),
+        default=None,
+        help=(
+            "Policy profile (restricted, standard, development). "
+            "Defaults to DARKWING_POLICY_PROFILE or 'restricted'."
+        ),
+    )
+    mcp_parser.add_argument(
+        "--allow-private-network",
+        action="store_true",
+        help="Explicitly allow private/loopback/link-local destinations.",
+    )
+    mcp_parser.add_argument(
+        "--check-dns",
+        action="store_true",
+        help="Validate DNS resolution does not point to blocked private/metadata IPs.",
+    )
+    mcp_parser.add_argument(
+        "--allow-fill",
+        action="store_true",
+        help="Enable ordinary non-secret field filling under restricted profile.",
+    )
+    mcp_parser.add_argument(
+        "--allow-browser-admin",
+        action="store_true",
+        help="Allow browser administration actions (e.g. tabs/contexts) in restricted profile.",
+    )
+    mcp_parser.add_argument(
+        "--screenshot-dir",
+        type=Path,
+        default=None,
+        help="Optional operator-scoped directory for saving MCP screenshots.",
+    )
+    mcp_parser.add_argument(
+        "--degraded-audit",
+        action="store_true",
+        help="Continue if mandatory audit log persistence fails.",
+    )
+    mcp_parser.add_argument(
+        "--headed",
+        action="store_true",
+        help="Default MCP browser launches to visible desktop windows.",
     )
     setup_parser = subparsers.add_parser(
         "mcp-setup",
@@ -188,12 +240,33 @@ def main(argv: Sequence[str] | None = None) -> int:
             if env_audit:
                 audit_path = env_audit
 
+        raw_profile = args.profile or os.environ.get("DARKWING_POLICY_PROFILE", "").strip()
+        if raw_profile and raw_profile not in ALL_POLICY_PROFILES:
+            print(f"Error: unsupported DARKWING_POLICY_PROFILE {raw_profile!r}", file=sys.stderr)
+            return 2
+        profile: PolicyProfile = (
+            cast(PolicyProfile, raw_profile) if raw_profile else "restricted"
+        )
+
+        action_overrides: dict[ActionCategory, PermissionLevel] = {}
+        if args.allow_fill:
+            action_overrides["fill_ordinary"] = "allow"
+        if args.allow_browser_admin:
+            action_overrides["browser_admin"] = "allow"
+
         server = DarkwingMCPServer(
+            profile=profile,
             locked_allowed_hosts=raw_hosts,
             default_respect_robots=not args.no_robots,
             default_requests_per_second=args.rps,
             default_audit_path=audit_path,
             default_executable_path=args.executable_path,
+            allow_private_networks=True if args.allow_private_network else None,
+            check_dns=args.check_dns,
+            action_permissions=action_overrides or None,
+            fail_on_audit_error=False if args.degraded_audit else None,
+            default_headless=not args.headed,
+            screenshot_dir=args.screenshot_dir,
         )
         asyncio.run(run_stdio_server(server))
         return 0

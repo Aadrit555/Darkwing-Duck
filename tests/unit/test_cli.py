@@ -106,14 +106,28 @@ def test_cli_mcp_parses_flags_and_env(monkeypatch: pytest.MonkeyPatch, tmp_path:
     monkeypatch.setenv("DARKWING_ALLOWED_HOSTS", "example.com, iana.org ")
     monkeypatch.setenv("DARKWING_AUDIT_PATH", str(tmp_path / "env.jsonl"))
 
-    rc = main(["mcp", "--no-robots", "--rps", "2.5"])
+    rc = main(
+        [
+            "mcp",
+            "--no-robots",
+            "--rps",
+            "2.5",
+            "--profile",
+            "standard",
+            "--allow-private-network",
+            "--allow-fill",
+        ]
+    )
     assert rc == 0
     assert len(captured) == 1
     server = captured[0]
+    assert server._profile == "standard"
     assert server._locked_allowed_hosts == ("example.com", "iana.org")
     assert server._default_respect_robots is False
     assert server._default_requests_per_second == 2.5
     assert server._default_audit_path == str(tmp_path / "env.jsonl")
+    assert server._policy.allow_private_networks_effective is True
+    assert server._policy._effective_permissions["fill_ordinary"] == "allow"
 
 
 def test_cli_mcp_stdio_roundtrip(tmp_path: Path) -> None:

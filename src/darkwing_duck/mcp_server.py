@@ -7,7 +7,7 @@ import contextlib
 import json
 import sys
 import traceback
-from collections.abc import Awaitable, Callable, Sequence
+from collections.abc import Awaitable, Callable, Mapping, Sequence
 from pathlib import Path
 from typing import Any
 
@@ -19,10 +19,20 @@ from .exceptions import (
     BrowserLaunchError,
     ChallengeEncountered,
     DarkwingDuckError,
+    HostNotAllowed,
+    PolicyConfigurationError,
     RateLimited,
 )
 from .page import AsyncPage
 from .policy import Policy
+from .security.network_rules import HostRule, parse_host_rule
+from .security.permissions import (
+    ALL_ACTION_CATEGORIES,
+    ActionCategory,
+    ApprovalHandler,
+    PermissionLevel,
+    PolicyProfile,
+)
 
 _SUPPORTED_PROTOCOL_VERSIONS = ("2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05")
 _STATELESS_TOOLS = frozenset({"darkwing_doctor", "browser_status", "audit_summary"})
@@ -51,24 +61,25 @@ def _tool_spec(
 _TOOL_DEFINITIONS: list[dict[str, Any]] = [
     _tool_spec(
         "darkwing_doctor",
-        "Check local Chrome/Chromium availability and Darkwing-Duck runtime diagnostics.",
-        {"executable_path": {"type": "string", "description": "Optional browser binary path."}},
+        "Check local Chrome/Chromium availability, policy readiness, and runtime diagnostics.",
+        {},
     ),
     _tool_spec(
         "browser_launch",
-        "Launch a managed Chromium browser governed by Darkwing-Duck navigation policy.",
+        "Launch a managed Chromium browser governed by server Darkwing-Duck policy.",
         {
-            "headless": {"type": "boolean", "default": False},
+            "headless": {"type": "boolean", "default": True},
             "allowed_hosts": {
                 "type": "array",
                 "items": {"type": "string"},
-                "description": "Optional host allowlist (locked if configured at server startup).",
+                "description": (
+                    "Optional host list to narrow (never expand) server allowed_hosts."
+                ),
             },
-            "respect_robots": {"type": "boolean", "default": True},
-            "requests_per_second": {"type": "number", "default": 0.5},
-            "audit_path": {"type": "string"},
-            "executable_path": {"type": "string"},
-            "user_data_dir": {"type": "string"},
+            "requests_per_second": {
+                "type": "number",
+                "description": "Optional per-host rate cap <= server requests_per_second.",
+            },
         },
     ),
     _tool_spec(
@@ -199,19 +210,33 @@ _TOOL_DEFINITIONS: list[dict[str, Any]] = [
     ),
 ]
 
+_TOOL_ALLOWED_ARGS: dict[str, frozenset[str]] = {
+    spec["name"]: frozenset(spec["inputSchema"]["properties"].keys()) for spec in _TOOL_DEFINITIONS
+}
+
 
 class DarkwingMCPServer:
-    """Stateful MCP server holding a single managed AsyncBrowser and Policy."""
+    """Stateful MCP server holding a single managed AsyncBrowser and authoritative Policy."""
 
     def __init__(
         self,
         *,
+        profile: PolicyProfile = "restricted",
         locked_allowed_hosts: Sequence[str] | None = None,
         default_respect_robots: bool = True,
         default_requests_per_second: float = 0.5,
         default_audit_path: str | Path | None = None,
         default_executable_path: str | Path | None = None,
+        allow_private_networks: bool | None = None,
+        check_dns: bool = False,
+        action_permissions: Mapping[ActionCategory, PermissionLevel] | None = None,
+        approval_handler: ApprovalHandler | None = None,
+        sensitive_selectors: Sequence[str] = (),
+        fail_on_audit_error: bool | None = None,
+        default_headless: bool = True,
+        screenshot_dir: str | Path | None = None,
     ) -> None:
+        self._profile: PolicyProfile = profile
         self._locked_allowed_hosts = (
             tuple(locked_allowed_hosts) if locked_allowed_hosts is not None else None
         )
@@ -219,16 +244,45 @@ class DarkwingMCPServer:
         self._default_requests_per_second = default_requests_per_second
         self._default_audit_path = default_audit_path
         self._default_executable_path = default_executable_path
+        self._default_headless = default_headless
+        self._screenshot_dir = screenshot_dir
 
         self._browser: AsyncBrowser | None = None
         self._active_target_id: str | None = None
+        self._narrowed_hosts: tuple[HostRule, ...] | None = None
         self._tool_lock = asyncio.Lock()
-        self._policy = Policy(
-            allowed_hosts=self._locked_allowed_hosts,
-            respect_robots=default_respect_robots,
-            requests_per_second=default_requests_per_second,
-            audit_path=default_audit_path,
-        )
+        self._config_error: str | None = None
+
+        try:
+            self._policy = Policy(
+                profile=profile,
+                allowed_hosts=self._locked_allowed_hosts,
+                respect_robots=default_respect_robots,
+                requests_per_second=default_requests_per_second,
+                audit_path=default_audit_path,
+                allow_private_networks=allow_private_networks,
+                check_dns=check_dns,
+                action_permissions=action_permissions,
+                approval_handler=approval_handler,
+                sensitive_selectors=sensitive_selectors,
+                fail_on_audit_error=fail_on_audit_error,
+            )
+        except PolicyConfigurationError as exc:
+            self._config_error = str(exc)
+            deny_all: dict[ActionCategory, PermissionLevel] = {
+                cat: "deny" for cat in ALL_ACTION_CATEGORIES
+            }
+            self._policy = Policy(
+                profile="standard",
+                allowed_hosts=(),
+                respect_robots=default_respect_robots,
+                requests_per_second=default_requests_per_second,
+                audit_path=default_audit_path,
+                allow_private_networks=False,
+                action_permissions=deny_all,
+                sensitive_selectors=sensitive_selectors,
+                fail_on_audit_error=fail_on_audit_error,
+            )
 
         self._handlers: dict[str, _ToolFn] = {
             "darkwing_doctor": self._tool_doctor,
@@ -305,6 +359,13 @@ class DarkwingMCPServer:
                 return _jsonrpc_error(msg_id, -32602, "Tool arguments must be an object")
 
             try:
+                allowed_keys = _TOOL_ALLOWED_ARGS[tool_name]
+                unknown_keys = sorted(set(arguments.keys()) - allowed_keys)
+                if unknown_keys:
+                    raise PolicyConfigurationError(
+                        f"Unsupported argument(s) for {tool_name}: {', '.join(unknown_keys)}",
+                        reason_code="UNSUPPORTED_TOOL_ARGUMENT",
+                    )
                 handler = self._handlers[tool_name]
                 if tool_name in _STATELESS_TOOLS:
                     payload = await handler(arguments)
@@ -319,9 +380,11 @@ class DarkwingMCPServer:
                     },
                 )
             except DarkwingDuckError as exc:
+                safe_msg, _ = self._policy.redactor.redact_text(str(exc))
                 err_payload: dict[str, Any] = {
                     "error_type": type(exc).__name__,
-                    "message": str(exc),
+                    "error_code": exc.error_code,
+                    "message": safe_msg,
                 }
                 if isinstance(exc, RateLimited):
                     err_payload["retry_after"] = exc.retry_after
@@ -337,9 +400,11 @@ class DarkwingMCPServer:
                     },
                 )
             except Exception as exc:
+                safe_msg, _ = self._policy.redactor.redact_text(str(exc))
                 err_payload = {
                     "error_type": type(exc).__name__,
-                    "message": str(exc),
+                    "error_code": "INTERNAL_ERROR",
+                    "message": safe_msg,
                 }
                 return _jsonrpc_result(
                     msg_id,
@@ -383,49 +448,115 @@ class DarkwingMCPServer:
     # ---- MCP Tool implementations ----
 
     async def _tool_doctor(self, args: dict[str, Any]) -> dict[str, Any]:
-        raw_exe = args.get("executable_path") or self._default_executable_path
         try:
-            exe = str(find_chromium_executable(raw_exe))
-            return {"status": "ok", "chromium_executable": exe, "version": __version__}
+            exe = str(find_chromium_executable(self._default_executable_path))
+            return {
+                "status": "ok",
+                "chromium_executable": exe,
+                "version": __version__,
+                "policy_profile": self._profile,
+                "browser_launch_ready": self._config_error is None,
+                "policy_error": self._config_error,
+            }
         except BrowserLaunchError as exc:
-            return {"status": "missing_chromium", "error": str(exc), "version": __version__}
+            return {
+                "status": "missing_chromium",
+                "error": str(exc),
+                "version": __version__,
+                "policy_profile": self._profile,
+                "browser_launch_ready": False,
+                "policy_error": self._config_error,
+            }
 
     async def _tool_browser_launch(self, args: dict[str, Any]) -> dict[str, Any]:
+        if self._config_error is not None:
+            self._policy.audit.record(
+                "escalation_blocked",
+                verdict="policy_configuration_error",
+                detail=self._config_error,
+                source="mcp",
+                tool="browser_launch",
+                action="browser_admin",
+                reason_codes=["POLICY_CONFIGURATION_ERROR"],
+                outcome="denied",
+                error_code="POLICY_CONFIGURATION_ERROR",
+            )
+            raise PolicyConfigurationError(
+                self._config_error,
+                reason_code="POLICY_CONFIGURATION_ERROR",
+            )
+
         if self._browser is not None and self._browser.is_connected():
             return await self._tool_browser_status({})
 
-        allowed = (
-            self._locked_allowed_hosts
-            if self._locked_allowed_hosts is not None
-            else args.get("allowed_hosts")
-        )
-        respect_robots = bool(args.get("respect_robots", self._default_respect_robots))
-        rps = float(args.get("requests_per_second", self._default_requests_per_second))
-        audit_path = args.get("audit_path", self._default_audit_path)
-        self._policy = Policy(
-            allowed_hosts=allowed,
-            respect_robots=respect_robots,
-            requests_per_second=rps,
-            audit_path=audit_path,
-        )
+        narrowed: tuple[HostRule, ...] | None = None
+        if "allowed_hosts" in args and args["allowed_hosts"] is not None:
+            raw_client_hosts = args["allowed_hosts"]
+            if not isinstance(raw_client_hosts, list) or not all(
+                isinstance(h, str) for h in raw_client_hosts
+            ):
+                raise PolicyConfigurationError("allowed_hosts must be a list of host strings")
+            req_rules = tuple(parse_host_rule(h) for h in raw_client_hosts)
+            narrowed = self._policy.narrow_hosts(raw_client_hosts)
+            if self._policy.allowed_hosts is not None and len(narrowed or ()) != len(req_rules):
+                self._policy.audit.record(
+                    "escalation_blocked",
+                    verdict="host_not_allowed",
+                    detail="Client allowed_hosts attempted to expand server allowlist",
+                    source="mcp",
+                    tool="browser_launch",
+                    action="browser_admin",
+                    reason_codes=["HOST_NOT_ALLOWED"],
+                    outcome="denied",
+                    error_code="HOST_NOT_ALLOWED",
+                )
+                raise HostNotAllowed(
+                    "Client allowed_hosts cannot expand server allowlist",
+                    reason_code="HOST_NOT_ALLOWED",
+                )
+            if self._policy.profile == "restricted" and not narrowed:
+                raise HostNotAllowed(
+                    "Narrowed allowed_hosts cannot be empty in restricted profile",
+                    reason_code="HOST_NOT_ALLOWED",
+                )
 
-        exe_path = args.get("executable_path") or self._default_executable_path
+        if "requests_per_second" in args and args["requests_per_second"] is not None:
+            req_rps = float(args["requests_per_second"])
+            if req_rps <= 0:
+                raise PolicyConfigurationError("requests_per_second must be positive")
+            if req_rps > self._policy.requests_per_second:
+                raise PolicyConfigurationError(
+                    "Client requests_per_second cannot exceed server rate limit",
+                    reason_code="POLICY_CONFIGURATION_ERROR",
+                )
+
+        self._narrowed_hosts = narrowed
         cfg = LaunchConfig(
-            headless=bool(args.get("headless", False)),
-            executable_path=exe_path,
-            user_data_dir=args.get("user_data_dir"),
+            headless=bool(args.get("headless", self._default_headless)),
+            executable_path=self._default_executable_path,
+            screenshot_dir=self._screenshot_dir,
         )
         self._browser = await AsyncBrowser.launch(policy=self._policy, config=cfg)
+        if narrowed is not None:
+            self._browser._default_context.set_narrowed_hosts(narrowed)
         page = await self._browser.new_page()
         self._active_target_id = page.target_id
         ver = await self._browser.version()
+        effective_hosts = (
+            [r.raw for r in narrowed]
+            if narrowed is not None
+            else (
+                list(self._policy.allowed_hosts)
+                if self._policy.allowed_hosts is not None
+                else None
+            )
+        )
         return {
             "status": "launched",
             "product": ver.get("product"),
             "active_target_id": self._active_target_id,
-            "allowed_hosts": list(self._policy.allowed_hosts)
-            if self._policy.allowed_hosts is not None
-            else None,
+            "policy_profile": self._policy.profile,
+            "allowed_hosts": effective_hosts,
             "respect_robots": self._policy.respect_robots,
             "requests_per_second": self._policy.requests_per_second,
         }

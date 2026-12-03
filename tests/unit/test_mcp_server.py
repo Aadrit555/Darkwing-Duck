@@ -246,3 +246,89 @@ async def test_mcp_discovery_versions_concurrency_and_cancellation(
     assert {"jsonrpc": "2.0", "id": "p1", "result": {}} in decoded
     assert [{"jsonrpc": "2.0", "id": "b1", "result": {"prompts": []}}] in decoded
     assert not any(isinstance(item, dict) and item.get("id") == "nav1" for item in decoded)
+
+
+async def test_mcp_restricted_blocks_missing_allowlist_and_escalation(tmp_path: Path) -> None:
+    fake_chrome = tmp_path / "chrome"
+    fake_chrome.write_text("bin", encoding="utf-8")
+
+    # Missing allowlist under restricted profile stays unavailable for browser_launch
+    unconfigured = DarkwingMCPServer(profile="restricted", default_executable_path=fake_chrome)
+    doc = await unconfigured.handle_message(
+        {
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "tools/call",
+            "params": {"name": "darkwing_doctor", "arguments": {}},
+        }
+    )
+    assert doc is not None
+    doc_payload = json.loads(doc["result"]["content"][0]["text"])
+    assert doc_payload["browser_launch_ready"] is False
+    assert doc_payload["policy_profile"] == "restricted"
+
+    launch_denied = await unconfigured.handle_message(
+        {
+            "jsonrpc": "2.0",
+            "id": 2,
+            "method": "tools/call",
+            "params": {"name": "browser_launch", "arguments": {}},
+        }
+    )
+    assert launch_denied is not None and launch_denied["result"]["isError"] is True
+    err = json.loads(launch_denied["result"]["content"][0]["text"])
+    assert err["error_code"] == "POLICY_CONFIGURATION_ERROR"
+
+    # Server with locked allowlist blocks unknown args, host expansion, and higher RPS
+    locked = DarkwingMCPServer(
+        profile="restricted",
+        locked_allowed_hosts=["example.com", "*.example.org"],
+        default_requests_per_second=1.0,
+        default_executable_path=fake_chrome,
+    )
+    unknown_arg = await locked.handle_message(
+        {
+            "jsonrpc": "2.0",
+            "id": 3,
+            "method": "tools/call",
+            "params": {
+                "name": "browser_launch",
+                "arguments": {"respect_robots": False},
+            },
+        }
+    )
+    assert unknown_arg is not None and unknown_arg["result"]["isError"] is True
+    assert json.loads(unknown_arg["result"]["content"][0]["text"])["error_code"] == (
+        "UNSUPPORTED_TOOL_ARGUMENT"
+    )
+
+    expand = await locked.handle_message(
+        {
+            "jsonrpc": "2.0",
+            "id": 4,
+            "method": "tools/call",
+            "params": {
+                "name": "browser_launch",
+                "arguments": {"allowed_hosts": ["example.com", "attacker.test"]},
+            },
+        }
+    )
+    assert expand is not None and expand["result"]["isError"] is True
+    assert json.loads(expand["result"]["content"][0]["text"])["error_code"] == "HOST_NOT_ALLOWED"
+
+    fast_rps = await locked.handle_message(
+        {
+            "jsonrpc": "2.0",
+            "id": 5,
+            "method": "tools/call",
+            "params": {
+                "name": "browser_launch",
+                "arguments": {"requests_per_second": 5.0},
+            },
+        }
+    )
+    assert fast_rps is not None and fast_rps["result"]["isError"] is True
+    assert (
+        json.loads(fast_rps["result"]["content"][0]["text"])["error_code"]
+        == "POLICY_CONFIGURATION_ERROR"
+    )
