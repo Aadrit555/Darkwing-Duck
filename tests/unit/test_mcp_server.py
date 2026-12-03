@@ -332,3 +332,102 @@ async def test_mcp_restricted_blocks_missing_allowlist_and_escalation(tmp_path: 
         json.loads(fast_rps["result"]["content"][0]["text"])["error_code"]
         == "POLICY_CONFIGURATION_ERROR"
     )
+
+
+async def test_mcp_non_echoing_fill_consequential_approval_and_redacted_outputs(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    approvals: list[str] = []
+    server = DarkwingMCPServer(
+        profile="restricted",
+        locked_allowed_hosts=["example.com"],
+        action_permissions={"fill_ordinary": "allow"},
+        approval_handler=lambda req: approvals.append(req.action) is None and req.origin == "https://example.com/form",
+    )
+
+    class _FakeLoc:
+        async def fill(self, _value: str) -> None:
+            return None
+
+        async def click(self) -> None:
+            return None
+
+        async def input_value(self) -> str:
+            raise AssertionError("dom_fill must never read or echo input_value")
+
+    class _FakePage:
+        target_id = "T-1"
+        url = "https://example.com/form?token=secret123"
+
+        async def title(self) -> str:
+            return "Form with Bearer supersecret_token_999"
+
+        async def evaluate(self, _expr: str) -> str:
+            return "Body with https://example.com/auth?code=otp99"
+
+        def locator(self, _sel: str) -> _FakeLoc:
+            return _FakeLoc()
+
+    fake_page = _FakePage()
+
+    async def _fake_resolve(_target_id: Any = None) -> Any:
+        return fake_page
+
+    monkeypatch.setattr(server, "_resolve_page", _fake_resolve)
+
+    # 1. dom_fill never echoes filled text
+    fill_resp = await server.handle_message(
+        {
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "tools/call",
+            "params": {
+                "name": "dom_fill",
+                "arguments": {"selector": "#email", "value": "secret-email@example.com"},
+            },
+        }
+    )
+    assert fill_resp is not None and fill_resp["result"]["isError"] is False
+    fill_data = json.loads(fill_resp["result"]["content"][0]["text"])
+    assert fill_data == {"status": "filled", "selector": "#email"}
+    assert "secret-email@example.com" not in json.dumps(fill_data)
+
+    # 2. page_state redacts tokens and URL query params before serialization
+    state_resp = await server.handle_message(
+        {
+            "jsonrpc": "2.0",
+            "id": 2,
+            "method": "tools/call",
+            "params": {"name": "page_state", "arguments": {}},
+        }
+    )
+    assert state_resp is not None and state_resp["result"]["isError"] is False
+    state_text = state_resp["result"]["content"][0]["text"]
+    assert "supersecret_token_999" not in state_text
+    assert "otp99" not in state_text
+    assert "secret123" not in state_text
+
+    # 3. Consequential click denies when approval_handler returns False
+    click_denied = await server.handle_message(
+        {
+            "jsonrpc": "2.0",
+            "id": 3,
+            "method": "tools/call",
+            "params": {
+                "name": "dom_click",
+                "arguments": {"selector": "#buy", "consequential": True},
+            },
+        }
+    )
+    assert click_denied is not None and click_denied["result"]["isError"] is True
+    assert (
+        json.loads(click_denied["result"]["content"][0]["text"])["error_code"]
+        == "APPROVAL_DENIED"
+    )
+    assert approvals == ["submit_consequential"]
+
+    mcp_events = [e for e in server._policy.audit.events() if e["source"] == "mcp"]
+    assert any(e["tool"] == "dom_fill" and e["outcome"] == "success" for e in mcp_events)
+    assert any(
+        e["tool"] == "dom_click" and e["error_code"] == "APPROVAL_DENIED" for e in mcp_events
+    )

@@ -6,6 +6,7 @@ import asyncio
 import contextlib
 import json
 import sys
+import time
 import traceback
 from collections.abc import Awaitable, Callable, Mapping, Sequence
 from pathlib import Path
@@ -33,6 +34,7 @@ from .security.permissions import (
     PermissionLevel,
     PolicyProfile,
 )
+from .security.redaction import REDACTED, bound_text, is_sensitive_field
 
 _SUPPORTED_PROTOCOL_VERSIONS = ("2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05")
 _STATELESS_TOOLS = frozenset({"darkwing_doctor", "browser_status", "audit_summary"})
@@ -154,6 +156,13 @@ _TOOL_DEFINITIONS: list[dict[str, Any]] = [
             "selector": {"type": "string"},
             "index": {"type": "integer"},
             "target_id": {"type": "string"},
+            "consequential": {
+                "type": "boolean",
+                "default": False,
+                "description": (
+                    "Mark click as submitting a consequential action for approval checks."
+                ),
+            },
         },
         required=["selector"],
     ),
@@ -212,6 +221,24 @@ _TOOL_DEFINITIONS: list[dict[str, Any]] = [
 
 _TOOL_ALLOWED_ARGS: dict[str, frozenset[str]] = {
     spec["name"]: frozenset(spec["inputSchema"]["properties"].keys()) for spec in _TOOL_DEFINITIONS
+}
+
+_TOOL_ACTION_MAP: dict[str, ActionCategory] = {
+    "darkwing_doctor": "observe",
+    "browser_launch": "browser_admin",
+    "browser_status": "observe",
+    "browser_close": "browser_admin",
+    "page_new": "navigate",
+    "page_navigate": "navigate",
+    "page_history": "navigate",
+    "page_state": "inspect",
+    "dom_query": "inspect",
+    "dom_click": "interact",
+    "dom_fill": "fill_ordinary",
+    "dom_select": "interact",
+    "input_press": "interact",
+    "input_scroll": "interact",
+    "audit_summary": "observe",
 }
 
 
@@ -358,6 +385,9 @@ class DarkwingMCPServer:
             if not isinstance(arguments, dict):
                 return _jsonrpc_error(msg_id, -32602, "Tool arguments must be an object")
 
+            started_at = time.monotonic()
+            tool_action = _TOOL_ACTION_MAP.get(tool_name, "interact")
+            should_audit = tool_name not in ("audit_summary", "darkwing_doctor")
             try:
                 allowed_keys = _TOOL_ALLOWED_ARGS[tool_name]
                 unknown_keys = sorted(set(arguments.keys()) - allowed_keys)
@@ -372,15 +402,36 @@ class DarkwingMCPServer:
                 else:
                     async with self._tool_lock:
                         payload = await handler(arguments)
+                safe_payload, _ = self._policy.redactor.redact_data(payload)
+                if should_audit:
+                    self._record_mcp_audit(
+                        tool_name=tool_name,
+                        action=tool_action,
+                        verdict="allowed",
+                        outcome="success",
+                        duration_ms=(time.monotonic() - started_at) * 1000.0,
+                        reason_codes=("ACTION_PERMITTED",),
+                    )
                 return _jsonrpc_result(
                     msg_id,
                     {
-                        "content": [{"type": "text", "text": json.dumps(payload, indent=2)}],
+                        "content": [{"type": "text", "text": json.dumps(safe_payload, indent=2)}],
                         "isError": False,
                     },
                 )
             except DarkwingDuckError as exc:
                 safe_msg, _ = self._policy.redactor.redact_text(str(exc))
+                if should_audit:
+                    self._record_mcp_audit(
+                        tool_name=tool_name,
+                        action=tool_action,
+                        verdict="denied",
+                        outcome="denied",
+                        duration_ms=(time.monotonic() - started_at) * 1000.0,
+                        reason_codes=(exc.error_code,),
+                        error_code=exc.error_code,
+                        detail=safe_msg,
+                    )
                 err_payload: dict[str, Any] = {
                     "error_type": type(exc).__name__,
                     "error_code": exc.error_code,
@@ -401,6 +452,17 @@ class DarkwingMCPServer:
                 )
             except Exception as exc:
                 safe_msg, _ = self._policy.redactor.redact_text(str(exc))
+                if should_audit:
+                    self._record_mcp_audit(
+                        tool_name=tool_name,
+                        action=tool_action,
+                        verdict="failed",
+                        outcome="failed",
+                        duration_ms=(time.monotonic() - started_at) * 1000.0,
+                        reason_codes=("INTERNAL_ERROR",),
+                        error_code="INTERNAL_ERROR",
+                        detail=safe_msg,
+                    )
                 err_payload = {
                     "error_type": type(exc).__name__,
                     "error_code": "INTERNAL_ERROR",
@@ -444,6 +506,40 @@ class DarkwingMCPServer:
         if index is not None:
             return loc.nth(index)
         return loc
+
+    def _record_mcp_audit(
+        self,
+        *,
+        tool_name: str,
+        action: ActionCategory,
+        verdict: str,
+        outcome: str,
+        duration_ms: float,
+        reason_codes: tuple[str, ...],
+        error_code: str | None = None,
+        detail: str = "",
+    ) -> None:
+        origin = ""
+        if self._browser is not None and self._browser.is_connected():
+            for page in self._browser.pages:
+                if page.target_id == self._active_target_id:
+                    origin = page.url
+                    break
+        with contextlib.suppress(Exception):
+            self._policy.audit.record(
+                "mcp_tool_call",
+                origin=origin,
+                verdict=verdict,
+                detail=detail,
+                target_id=self._active_target_id,
+                source="mcp",
+                tool=tool_name,
+                action=action,
+                reason_codes=reason_codes,
+                outcome=outcome,
+                duration_ms=duration_ms,
+                error_code=error_code,
+            )
 
     # ---- MCP Tool implementations ----
 
@@ -633,24 +729,47 @@ class DarkwingMCPServer:
 
     async def _tool_page_state(self, args: dict[str, Any]) -> dict[str, Any]:
         page = await self._resolve_page(args.get("target_id"))
-        max_chars = max(100, int(args.get("max_chars", 8000)))
-        text = await page.evaluate("document.body ? document.body.innerText : ''")
-        text_str = str(text or "")
+        self._policy.enforce_action(
+            "inspect",
+            origin=page.url,
+            target_id=page.target_id,
+            source="mcp",
+            tool="page_state",
+        )
+        max_allowed = (
+            self._browser.config.max_output_chars if self._browser is not None else 8000
+        )
+        max_chars = max(100, min(int(args.get("max_chars", 8000)), max_allowed))
+        raw_text = await page.evaluate("document.body ? document.body.innerText : ''")
+        red_text, _ = self._policy.redactor.redact_text(str(raw_text or ""))
+        bounded_text, truncated = bound_text(red_text, max_chars=max_chars)
+        title_red, _ = self._policy.redactor.redact_text(await page.title())
         payload: dict[str, Any] = {
             "target_id": page.target_id,
             "url": page.url,
-            "title": await page.title(),
-            "text": text_str[:max_chars],
-            "truncated": len(text_str) > max_chars,
+            "title": title_red,
+            "text": bounded_text,
+            "truncated": truncated,
         }
         if args.get("include_html"):
-            html = await page.content()
-            payload["html"] = html[:max_chars]
+            raw_html = await page.content()
+            red_html, _ = self._policy.redactor.redact_text(raw_html)
+            bounded_html, html_trunc = bound_text(red_html, max_chars=max_chars)
+            payload["html"] = bounded_html
+            payload["html_truncated"] = html_trunc
         return payload
 
     async def _tool_dom_query(self, args: dict[str, Any]) -> dict[str, Any]:
         page = await self._resolve_page(args.get("target_id"))
         selector = str(args["selector"])
+        self._policy.enforce_action(
+            "inspect",
+            origin=page.url,
+            target_id=page.target_id,
+            source="mcp",
+            tool="dom_query",
+            selector=selector,
+        )
         limit = max(1, min(50, int(args.get("limit", 10))))
         loc = page.locator(selector)
         total = await loc.count()
@@ -658,10 +777,26 @@ class DarkwingMCPServer:
         handles = await loc.element_handles()
         try:
             for idx, handle in enumerate(handles[:limit]):
+                meta = await handle.field_metadata()
+                sensitive = is_sensitive_field(
+                    selector=selector,
+                    input_type=meta.get("type", ""),
+                    name=meta.get("name", ""),
+                    field_id=meta.get("id", ""),
+                    autocomplete=meta.get("autocomplete", ""),
+                    aria_label=meta.get("aria-label", ""),
+                    custom_patterns=self._policy.sensitive_selectors,
+                )
+                if sensitive:
+                    item_text = REDACTED
+                else:
+                    raw_item = (await handle.text_content() or "").strip()
+                    red_item, _ = self._policy.redactor.redact_text(raw_item)
+                    item_text, _ = bound_text(red_item, max_chars=500)
                 items.append(
                     {
                         "index": idx,
-                        "text": (await handle.text_content() or "").strip(),
+                        "text": item_text,
                         "visible": await handle.is_visible(),
                         "enabled": await handle.is_enabled(),
                         "bounding_box": await handle.bounding_box(),
@@ -674,15 +809,34 @@ class DarkwingMCPServer:
 
     async def _tool_dom_click(self, args: dict[str, Any]) -> dict[str, Any]:
         page = await self._resolve_page(args.get("target_id"))
-        loc = self._get_locator(page, str(args["selector"]), args.get("index"))
+        selector = str(args["selector"])
+        if args.get("consequential"):
+            self._policy.enforce_action(
+                "submit_consequential",
+                origin=page.url,
+                target_id=page.target_id,
+                source="mcp",
+                tool="dom_click",
+                summary=f"Consequential click on {selector}",
+            )
+        else:
+            self._policy.enforce_action(
+                "interact",
+                origin=page.url,
+                target_id=page.target_id,
+                source="mcp",
+                tool="dom_click",
+            )
+        loc = self._get_locator(page, selector, args.get("index"))
         await loc.click()
         return {"status": "clicked", "url": page.url, "title": await page.title()}
 
     async def _tool_dom_fill(self, args: dict[str, Any]) -> dict[str, Any]:
         page = await self._resolve_page(args.get("target_id"))
-        loc = self._get_locator(page, str(args["selector"]), args.get("index"))
+        selector = str(args["selector"])
+        loc = self._get_locator(page, selector, args.get("index"))
         await loc.fill(str(args["value"]))
-        return {"status": "filled", "value": await loc.input_value()}
+        return {"status": "filled", "selector": selector}
 
     async def _tool_dom_select(self, args: dict[str, Any]) -> dict[str, Any]:
         page = await self._resolve_page(args.get("target_id"))
@@ -694,15 +848,57 @@ class DarkwingMCPServer:
     async def _tool_input_press(self, args: dict[str, Any]) -> dict[str, Any]:
         page = await self._resolve_page(args.get("target_id"))
         if "text" in args and args["text"] is not None:
-            await page.keyboard.type_text(str(args["text"]))
+            active_meta = await page.evaluate(
+                """
+                (() => {
+                    const el = document.activeElement;
+                    if (!el) return {};
+                    const attr = (n) => (el.getAttribute ? (el.getAttribute(n) || "") : "");
+                    return {
+                        type: String(el.type || attr("type") || ""),
+                        name: String(el.name || attr("name") || ""),
+                        id: String(el.id || attr("id") || ""),
+                        autocomplete: String(el.autocomplete || attr("autocomplete") || ""),
+                        "aria-label": String(attr("aria-label") || "")
+                    };
+                })()
+                """
+            )
+            meta = active_meta if isinstance(active_meta, dict) else {}
+            action = self._policy.enforce_action(
+                "fill_ordinary",
+                origin=page.url,
+                target_id=page.target_id,
+                source="mcp",
+                tool="input_press",
+                field_metadata={str(k): str(v or "") for k, v in meta.items()},
+            )
+            text_val = str(args["text"])
+            if action == "fill_sensitive":
+                self._policy.redactor.register_secret(text_val)
+            await page.keyboard.type_text(text_val)
             return {"status": "typed"}
         if "key" in args and args["key"] is not None:
+            self._policy.enforce_action(
+                "interact",
+                origin=page.url,
+                target_id=page.target_id,
+                source="mcp",
+                tool="input_press",
+            )
             await page.keyboard.press(str(args["key"]))
             return {"status": "pressed", "key": str(args["key"])}
         raise ValueError("Specify either 'key' or 'text'")
 
     async def _tool_input_scroll(self, args: dict[str, Any]) -> dict[str, Any]:
         page = await self._resolve_page(args.get("target_id"))
+        self._policy.enforce_action(
+            "interact",
+            origin=page.url,
+            target_id=page.target_id,
+            source="mcp",
+            tool="input_scroll",
+        )
         dx = float(args.get("delta_x", 0.0))
         dy = float(args.get("delta_y", 300.0))
         await page.mouse.wheel(delta_x=dx, delta_y=dy)
