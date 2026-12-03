@@ -22,6 +22,8 @@ from ..config import LaunchConfig
 from ..exceptions import BrowserLaunchError
 
 _ENV_BIN_VARS = ("DARKWING_CHROMIUM_PATH", "CHROME_PATH", "CHROMIUM_PATH")
+_LOOPBACK_HOSTS = frozenset({"127.0.0.1", "localhost", "::1"})
+_DEFAULT_URLOPEN = urllib.request.urlopen
 
 
 def _candidate_executable_paths() -> list[Path]:
@@ -149,8 +151,14 @@ def discover_ws_endpoint(endpoint_url: str, *, timeout: float = 5.0) -> str:
 
     origin = f"{scheme}://{parsed.netloc}"
     version_url = f"{origin}/json/version"
+    host = parsed.hostname.strip("[]").lower()
     try:
-        with urllib.request.urlopen(version_url, timeout=timeout) as resp:
+        if host in _LOOPBACK_HOSTS and urllib.request.urlopen is _DEFAULT_URLOPEN:
+            opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+            resp_ctx = opener.open(version_url, timeout=timeout)
+        else:
+            resp_ctx = urllib.request.urlopen(version_url, timeout=timeout)
+        with resp_ctx as resp:
             payload = json.loads(resp.read().decode("utf-8", errors="replace"))
     except (urllib.error.URLError, TimeoutError, OSError, json.JSONDecodeError) as exc:
         raise BrowserLaunchError(

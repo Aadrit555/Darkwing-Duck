@@ -140,7 +140,11 @@ async def test_command_timeout_and_unexpected_disconnect() -> None:
     assert conn.is_closed
 
 
-async def test_websockets_async_transport_loopback() -> None:
+async def test_websockets_async_transport_loopback(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("HTTP_PROXY", "http://127.0.0.1:9")
+    monkeypatch.setenv("HTTPS_PROXY", "http://127.0.0.1:9")
+    monkeypatch.delenv("NO_PROXY", raising=False)
+
     async def echo_cdp(ws: ServerConnection) -> None:
         async for raw in ws:
             req = json.loads(raw)

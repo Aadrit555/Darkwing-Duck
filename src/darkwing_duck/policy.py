@@ -28,11 +28,23 @@ from .exceptions import (
 
 _SUPPORTED_SCHEMES = frozenset({"http", "https"})
 _ROBOTS_ERROR_MODES = frozenset({"deny", "allow"})
+_LOOPBACK_HOSTS = frozenset({"127.0.0.1", "localhost", "::1"})
+_DEFAULT_URLOPEN = urllib.request.urlopen
 
 
 def _open_robots_url(request: urllib.request.Request, timeout: float) -> Any:
-    if request.full_url.startswith("https://"):
-        ctx = ssl.create_default_context(cafile=certifi.where())
+    host = (urlsplit(request.full_url).hostname or "").strip("[]").lower()
+    ctx = (
+        ssl.create_default_context(cafile=certifi.where())
+        if request.full_url.startswith("https://")
+        else None
+    )
+    if host in _LOOPBACK_HOSTS and urllib.request.urlopen is _DEFAULT_URLOPEN:
+        handlers: list[Any] = [urllib.request.ProxyHandler({})]
+        if ctx is not None:
+            handlers.append(urllib.request.HTTPSHandler(context=ctx))
+        return urllib.request.build_opener(*handlers).open(request, timeout=timeout)
+    if ctx is not None:
         try:
             return urllib.request.urlopen(request, timeout=timeout, context=ctx)
         except TypeError:

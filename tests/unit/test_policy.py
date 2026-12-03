@@ -213,3 +213,14 @@ def test_policy_robots_https_uses_certifi_context(monkeypatch: pytest.MonkeyPatc
     policy.before_navigation("https://secure.example.com/")
     assert len(seen_contexts) == 1
     assert seen_contexts[0] is not None
+
+
+def test_policy_robots_loopback_bypasses_http_proxy(monkeypatch: pytest.MonkeyPatch) -> None:
+    from tests.fixtures.http_server import LocalTestServer
+
+    monkeypatch.setenv("HTTP_PROXY", "http://127.0.0.1:9")
+    monkeypatch.delenv("NO_PROXY", raising=False)
+    with LocalTestServer() as srv:
+        policy = Policy(respect_robots=True, requests_per_second=100.0)
+        policy.before_navigation(f"{srv.base_url}/")
+        assert policy.audit.summary()["verdicts"] == {"allowed": 1}
