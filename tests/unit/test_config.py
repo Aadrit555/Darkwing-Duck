@@ -33,6 +33,8 @@ def test_launch_config_rejects_unsafe_debugging_flags() -> None:
         LaunchConfig(args=["--remote-debugging-port=9222"])
     with pytest.raises(ValueError, match="user_data_dir"):
         LaunchConfig(args=["--user-data-dir=/tmp/bad"])
+    with pytest.raises(ValueError, match="disable-web-security"):
+        LaunchConfig(args=["--disable-web-security"])
     # Explicit loopback address is accepted
     ok = LaunchConfig(args=["--remote-debugging-address=127.0.0.1"])
     assert ok.args == ("--remote-debugging-address=127.0.0.1",)
@@ -57,3 +59,7 @@ def test_launch_config_rejects_invalid_numeric_or_string_fields() -> None:
         LaunchConfig(executable_path="   ")
     with pytest.raises(ValueError, match="user_data_dir"):
         LaunchConfig(user_data_dir="")
+    with pytest.raises(ValueError, match="max_contexts"):
+        LaunchConfig(max_contexts=0)
+    with pytest.raises(ValueError, match="screenshot_dir"):
+        LaunchConfig(screenshot_dir="  ")

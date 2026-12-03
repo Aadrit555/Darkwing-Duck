@@ -18,6 +18,7 @@ from ..input.mouse import AsyncMouse
 from ..network.monitor import NetworkMonitor
 from ..network.response import Response
 from ..policy import Policy
+from ..security.network_rules import HostRule
 from .frame import AsyncFrame
 from .lifecycle import PageLifecycle
 from .navigation import NavigationController
@@ -35,6 +36,7 @@ class AsyncPage:
         config: LaunchConfig | None = None,
         close_target_fn: Callable[[str], Awaitable[Any]] | None = None,
         activate_target_fn: Callable[[str], Awaitable[Any]] | None = None,
+        narrowed_hosts: tuple[HostRule, ...] | None = None,
     ) -> None:
         self.target_id = target_id
         self._session = session
@@ -45,7 +47,13 @@ class AsyncPage:
 
         self._events = EventDispatcher()
         self._lifecycle = PageLifecycle(session, self._events)
-        self._monitor = NetworkMonitor(session, policy, dispatcher=self._events)
+        self._monitor = NetworkMonitor(
+            session,
+            policy,
+            dispatcher=self._events,
+            target_id=target_id,
+            narrowed_hosts=narrowed_hosts,
+        )
         self._mouse = AsyncMouse(session, slow_mo_ms=self._config.slow_mo_ms)
         self._keyboard = AsyncKeyboard(session, slow_mo_ms=self._config.slow_mo_ms)
         self._navigation = NavigationController(

@@ -7,9 +7,10 @@ from typing import Any
 
 from ..cdp.events import EventDispatcher, EventHandler
 from ..config import LaunchConfig
-from ..exceptions import CDPError, ConnectionClosedError
+from ..exceptions import CDPError, ConnectionClosedError, ResourceLimitError
 from ..page.page import AsyncPage
 from ..policy import Policy
+from ..security.network_rules import HostRule
 from .target import TargetInfo, TargetManager
 
 
@@ -24,15 +25,25 @@ class AsyncBrowserContext:
         policy: Policy,
         config: LaunchConfig,
         on_disposed: Any = None,
+        narrowed_hosts: tuple[HostRule, ...] | None = None,
+        page_count_fn: Any = None,
     ) -> None:
         self._context_id = context_id
         self._targets = targets
         self._policy = policy
         self._config = config
         self._on_disposed = on_disposed
+        self._narrowed_hosts = narrowed_hosts
+        self._page_count_fn = page_count_fn
         self._pages: dict[str, AsyncPage] = {}
         self._events = EventDispatcher()
         self._closed = False
+
+    def set_narrowed_hosts(self, narrowed_hosts: tuple[HostRule, ...] | None) -> None:
+        """Update narrowed allowlist rules on future and existing context pages."""
+        self._narrowed_hosts = narrowed_hosts
+        for page in self._pages.values():
+            page._monitor.set_narrowed_hosts(narrowed_hosts)
 
     @property
     def context_id(self) -> str | None:
@@ -56,6 +67,11 @@ class AsyncBrowserContext:
         """Create a new tab in this BrowserContext, attach CDP session, and arm policy."""
         if self._closed:
             raise ConnectionClosedError("BrowserContext is closed")
+        total_pages = self._page_count_fn() if callable(self._page_count_fn) else len(self.pages)
+        if total_pages >= self._config.max_pages:
+            raise ResourceLimitError(
+                f"Page limit exceeded (max_pages={self._config.max_pages})"
+            )
 
         target_id = await self._targets.create_target(
             "about:blank",
@@ -69,6 +85,7 @@ class AsyncBrowserContext:
             config=self._config,
             close_target_fn=self._close_page_target,
             activate_target_fn=self._targets.activate_target,
+            narrowed_hosts=self._narrowed_hosts,
         )
         await page.initialize()
         self._pages[target_id] = page
@@ -90,6 +107,7 @@ class AsyncBrowserContext:
             config=self._config,
             close_target_fn=self._close_page_target,
             activate_target_fn=self._targets.activate_target,
+            narrowed_hosts=self._narrowed_hosts,
         )
         await page.initialize()
         self._pages[target_id] = page

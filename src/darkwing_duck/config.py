@@ -55,6 +55,8 @@ def _validate_chromium_args(args: Sequence[str]) -> tuple[str, ...]:
                 raise ValueError(
                     "--remote-debugging-address must remain bound to a loopback address"
                 )
+        if lower == "--disable-web-security":
+            raise ValueError("--disable-web-security is not permitted by Darkwing-Duck")
         validated.append(flag)
     return tuple(validated)
 
@@ -73,6 +75,13 @@ class LaunchConfig:
     navigation_timeout_seconds: float = 30.0
     viewport_width: int = 1280
     viewport_height: int = 720
+    max_contexts: int = 16
+    max_pages: int = 32
+    max_output_chars: int = 16_000
+    max_pending_commands: int = 256
+    max_event_listeners: int = 256
+    max_screenshot_bytes: int = 5 * 1024 * 1024
+    screenshot_dir: str | Path | None = None
     env: Mapping[str, str] | None = field(default=None)
 
     def __post_init__(self) -> None:
@@ -98,16 +107,21 @@ class LaunchConfig:
                 self.navigation_timeout_seconds, "navigation_timeout_seconds"
             ),
         )
-        object.__setattr__(
-            self,
+        for field_name in (
             "viewport_width",
-            _require_positive_int(self.viewport_width, "viewport_width"),
-        )
-        object.__setattr__(
-            self,
             "viewport_height",
-            _require_positive_int(self.viewport_height, "viewport_height"),
-        )
+            "max_contexts",
+            "max_pages",
+            "max_output_chars",
+            "max_pending_commands",
+            "max_event_listeners",
+            "max_screenshot_bytes",
+        ):
+            object.__setattr__(
+                self,
+                field_name,
+                _require_positive_int(getattr(self, field_name), field_name),
+            )
         object.__setattr__(self, "args", _validate_chromium_args(self.args))
 
         if self.executable_path is not None:
@@ -121,3 +135,9 @@ class LaunchConfig:
             if not profile_str:
                 raise ValueError("user_data_dir must not be empty")
             object.__setattr__(self, "user_data_dir", Path(profile_str))
+
+        if self.screenshot_dir is not None:
+            shot_str = str(self.screenshot_dir).strip()
+            if not shot_str:
+                raise ValueError("screenshot_dir must not be empty")
+            object.__setattr__(self, "screenshot_dir", Path(shot_str))

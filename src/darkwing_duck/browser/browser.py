@@ -12,7 +12,13 @@ from ..cdp.connection import CDPConnection
 from ..cdp.events import EventDispatcher, EventHandler
 from ..cdp.transport import WebSocketTransport
 from ..config import LaunchConfig
-from ..exceptions import CDPError, ConnectionClosedError, DarkwingTimeoutError
+from ..exceptions import (
+    CDPError,
+    ConnectionClosedError,
+    DarkwingTimeoutError,
+    PolicyViolation,
+    ResourceLimitError,
+)
 from ..page.page import AsyncPage
 from ..policy import Policy
 from .context import AsyncBrowserContext
@@ -46,6 +52,7 @@ class AsyncBrowser:
             targets=targets,
             policy=policy,
             config=config,
+            page_count_fn=lambda: len(self.pages),
         )
         self._contexts: dict[str, AsyncBrowserContext] = {}
 
@@ -173,6 +180,10 @@ class AsyncBrowser:
         """Create a new isolated BrowserContext."""
         if self._closed:
             raise ConnectionClosedError("Browser is closed")
+        if len(self.contexts) >= self._config.max_contexts:
+            raise ResourceLimitError(
+                f"Context limit exceeded (max_contexts={self._config.max_contexts})"
+            )
         ctx_id = await self._targets.create_browser_context()
         ctx = AsyncBrowserContext(
             context_id=ctx_id,
@@ -180,6 +191,7 @@ class AsyncBrowser:
             policy=self._policy,
             config=self._config,
             on_disposed=self._remove_context,
+            page_count_fn=lambda: len(self.pages),
         )
         self._contexts[ctx_id] = ctx
         return ctx
@@ -195,6 +207,26 @@ class AsyncBrowser:
     async def _on_target_created(self, info: TargetInfo) -> None:
         if self._closed or info.type != "page" or info.opener_id is None:
             return
+        if info.url and info.url != "about:blank":
+            try:
+                await asyncio.to_thread(
+                    self._policy.before_navigation,
+                    info.url,
+                    pace=False,
+                    check_robots=False,
+                    target_id=info.target_id,
+                    source="browser",
+                )
+            except PolicyViolation:
+                with contextlib.suppress(ConnectionClosedError, CDPError):
+                    await self._targets.close_target(info.target_id)
+                return
+
+        if len(self.pages) >= self._config.max_pages:
+            with contextlib.suppress(ConnectionClosedError, CDPError):
+                await self._targets.close_target(info.target_id)
+            return
+
         for ctx in self.contexts:
             if ctx.owns_target(info):
                 with contextlib.suppress(ConnectionClosedError, CDPError):

@@ -6,8 +6,11 @@ import asyncio
 import json
 from typing import Any
 
+import pytest
+
 from darkwing_duck.browser import AsyncBrowser
-from darkwing_duck.exceptions import ConnectionClosedError
+from darkwing_duck.config import LaunchConfig
+from darkwing_duck.exceptions import ConnectionClosedError, ResourceLimitError
 from darkwing_duck.policy import Policy
 
 
@@ -111,3 +114,49 @@ async def test_async_browser_contexts_tabs_and_close() -> None:
     await browser.close()
     assert browser.is_connected() is False
     assert any(c["method"] == "Browser.close" for c in transport.sent)
+
+
+async def test_browser_closes_disallowed_popup_and_enforces_resource_limits() -> None:
+    transport = _FakeBrowserTransport()
+    policy = Policy(
+        profile="restricted",
+        allowed_hosts=["example.com"],
+        respect_robots=False,
+    )
+    cfg = LaunchConfig(max_contexts=2, max_pages=1)
+    browser = await AsyncBrowser.connect(
+        "ws://127.0.0.1:9222/devtools/browser/test",
+        policy=policy,
+        config=cfg,
+        transport=transport,
+    )
+
+    await browser.new_page()
+    with pytest.raises(ResourceLimitError, match="Page limit"):
+        await browser.new_page()
+
+    await browser.new_context()
+    with pytest.raises(ResourceLimitError, match="Context limit"):
+        await browser.new_context()
+
+    # Disallowed popup opened by T-1 is closed automatically without attaching
+    transport._push(
+        {
+            "method": "Target.targetCreated",
+            "params": {
+                "targetInfo": {
+                    "targetId": "POPUP-1",
+                    "type": "page",
+                    "url": "https://evil.org/popup",
+                    "openerId": "T-1",
+                }
+            },
+        }
+    )
+    await asyncio.sleep(0.05)
+    closed_ids = [
+        c["params"]["targetId"] for c in transport.sent if c["method"] == "Target.closeTarget"
+    ]
+    assert "POPUP-1" in closed_ids
+
+    await browser.close()
