@@ -283,6 +283,55 @@ def test_policy_evaluate_dry_run_is_side_effect_free() -> None:
     pw = policy.evaluate("fill_ordinary", selector="input[type='password']")
     assert pw.verdict == "denied"
     assert pw.reason_codes == ("SENSITIVE_DATA_BLOCKED",)
-
     # Side-effect free: dry-run wrote zero audit events
     assert policy.audit.summary()["total_events"] == 0
+
+
+def test_policy_dry_run_and_live_execution_parity() -> None:
+    policy = Policy(
+        profile="restricted",
+        allowed_hosts=["example.com"],
+        respect_robots=True,
+        requests_per_second=50.0,
+    )
+    events_before = len(policy.audit.events())
+
+    # Pre-seed robots parser cache to verify cached robots denial parity without network I/O
+    import time
+    from urllib.robotparser import RobotFileParser
+
+    rp = RobotFileParser()
+    rp.parse(["User-agent: *", "Disallow: /private/"])
+    policy._robots_cache["https://example.com"] = (time.monotonic() + 60.0, rp)
+
+    cases: list[tuple[Any, str | None, str, type[Exception] | None]] = [
+        ("navigate", "https://example.com/public", "", None),
+        ("navigate", "https://example.com/private/secret", "", RobotsDenied),
+        ("navigate", "https://other.test/page", "", HostNotAllowed),
+        ("navigate", "http://127.0.0.1:8000/", "", PrivateNetworkBlocked),
+        ("navigate", "javascript:alert(1)", "", UnsupportedScheme),
+        ("fill_ordinary", None, "input[type='text']", ActionNotAllowed),
+        ("fill_ordinary", None, "input[type='password']", SensitiveDataBlockedError),
+        ("submit_consequential", None, "#checkout", ApprovalRequiredError),
+    ]
+
+    for action, dest, selector, expected_exc in cases:
+        decision = policy.evaluate(action, dest, selector=selector)
+        # Dry-run MUST NOT append audit events
+        assert len(policy.audit.events()) == events_before
+
+        if expected_exc is None:
+            assert decision.verdict == "allowed"
+            assert dest is not None
+            policy.before_navigation(dest, pace=False)
+            events_before += 1
+        else:
+            assert decision.verdict in ("denied", "approval_required")
+            with pytest.raises(expected_exc) as exc_info:
+                if dest is not None:
+                    policy.before_navigation(dest, pace=False)
+                else:
+                    policy.enforce_action(action, origin="https://example.com", selector=selector)
+            assert exc_info.value.error_code == decision.reason_codes[0]
+            events_before += 1
+    assert len(policy.audit.events()) == events_before

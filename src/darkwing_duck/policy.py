@@ -284,6 +284,43 @@ class Policy:
                     break
         return tuple(narrowed)
 
+    def _resolve_effective_action(
+        self,
+        action: ActionCategory,
+        *,
+        selector: str = "",
+        field_metadata: Mapping[str, str] | None = None,
+    ) -> ActionCategory:
+        if action in ("fill_ordinary", "fill_sensitive"):
+            meta = field_metadata or {}
+            if is_sensitive_field(
+                selector=selector,
+                input_type=meta.get("type", ""),
+                name=meta.get("name", ""),
+                field_id=meta.get("id", ""),
+                autocomplete=meta.get("autocomplete", ""),
+                aria_label=meta.get("aria-label", ""),
+                custom_patterns=self.sensitive_selectors,
+            ):
+                return "fill_sensitive"
+        return action
+
+    def _evaluate_destination(
+        self,
+        destination: str,
+        *,
+        narrowed_hosts: Sequence[HostRule] | None = None,
+    ) -> Any:
+        rules = narrowed_hosts if narrowed_hosts is not None else self._host_rules
+        return check_destination_network(
+            destination,
+            allowed_rules=rules,
+            allowed_schemes=_SUPPORTED_SCHEMES,
+            allow_private_networks=self._effective_allow_private,
+            check_dns=self.check_dns,
+            fail_on_dns_error=self.fail_on_dns_error,
+        )
+
     def evaluate(
         self,
         action: ActionCategory,
@@ -297,21 +334,11 @@ class Policy:
     ) -> PolicyDecision:
         """Side-effect-free evaluation returning a typed PolicyDecision."""
         safe_dest = sanitize_url_summary(destination) if destination else ""
-        effective_action: ActionCategory = action
-
-        if action in ("fill_ordinary", "fill_sensitive"):
-            meta = field_metadata or {}
-            sensitive = is_sensitive_field(
-                selector=selector,
-                input_type=meta.get("type", ""),
-                name=meta.get("name", ""),
-                field_id=meta.get("id", ""),
-                autocomplete=meta.get("autocomplete", ""),
-                aria_label=meta.get("aria-label", ""),
-                custom_patterns=self.sensitive_selectors,
-            )
-            if sensitive:
-                effective_action = "fill_sensitive"
+        effective_action = self._resolve_effective_action(
+            action,
+            selector=selector,
+            field_metadata=field_metadata,
+        )
 
         action_decision = evaluate_action_permission(
             effective_action,
@@ -333,15 +360,7 @@ class Policy:
             )
 
         if destination is not None:
-            rules = narrowed_hosts if narrowed_hosts is not None else self._host_rules
-            net = check_destination_network(
-                destination,
-                allowed_rules=rules,
-                allowed_schemes=_SUPPORTED_SCHEMES,
-                allow_private_networks=self._effective_allow_private,
-                check_dns=self.check_dns,
-                fail_on_dns_error=self.fail_on_dns_error,
-            )
+            net = self._evaluate_destination(destination, narrowed_hosts=narrowed_hosts)
             if not net.allowed:
                 return PolicyDecision(
                     verdict="denied",
@@ -389,19 +408,11 @@ class Policy:
         field_metadata: Mapping[str, str] | None = None,
     ) -> ActionCategory:
         """Enforce action permissions (including live approval) or raise PolicyViolation."""
-        effective_action: ActionCategory = action
-        if action in ("fill_ordinary", "fill_sensitive"):
-            meta = field_metadata or {}
-            if is_sensitive_field(
-                selector=selector,
-                input_type=meta.get("type", ""),
-                name=meta.get("name", ""),
-                field_id=meta.get("id", ""),
-                autocomplete=meta.get("autocomplete", ""),
-                aria_label=meta.get("aria-label", ""),
-                custom_patterns=self.sensitive_selectors,
-            ):
-                effective_action = "fill_sensitive"
+        effective_action = self._resolve_effective_action(
+            action,
+            selector=selector,
+            field_metadata=field_metadata,
+        )
 
         decision = evaluate_action_permission(
             effective_action,
@@ -466,16 +477,16 @@ class Policy:
         tool: str | None = None,
     ) -> None:
         """Validate scheme, allowlist, SSRF/DNS, robots.txt, and enforce per-host pacing."""
-        rules = narrowed_hosts if narrowed_hosts is not None else self._host_rules
-        net = check_destination_network(
-            url,
-            allowed_rules=rules,
-            allowed_schemes=_SUPPORTED_SCHEMES,
-            allow_private_networks=self._effective_allow_private,
-            check_dns=self.check_dns,
-            fail_on_dns_error=self.fail_on_dns_error,
-        )
         origin = origin_from_url(url)
+        self.enforce_action(
+            action,
+            origin=origin,
+            session_id=session_id,
+            target_id=target_id,
+            source=source,
+            tool=tool,
+        )
+        net = self._evaluate_destination(url, narrowed_hosts=narrowed_hosts)
 
         if not net.allowed:
             if net.reason_code == "UNSUPPORTED_SCHEME":

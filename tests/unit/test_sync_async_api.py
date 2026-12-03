@@ -249,3 +249,39 @@ def test_sync_page_isolation_idempotent_close_and_portal_cancellation() -> None:
 
     assert len(err_box) == 1
     assert isinstance(err_box[0], ConnectionClosedError)
+
+
+def test_sync_and_async_browser_policy_evaluate_parity() -> None:
+    policy = Policy(
+        profile="restricted",
+        allowed_hosts=["example.com"],
+        respect_robots=False,
+        requests_per_second=100.0,
+    )
+    transport = _FakeSyncAsyncTransport()
+    with Browser.connect(
+        "ws://127.0.0.1:9222/devtools/browser/3",
+        policy=policy,
+        transport=transport,
+    ) as browser:
+        sent_before = len(transport.sent)
+        audit_before = len(browser.policy.audit.events())
+
+        ok = browser.policy.evaluate("navigate", "https://example.com/ok")
+        bad = browser.policy.evaluate("navigate", "https://blocked.org/")
+        approval = browser.policy.evaluate("submit_consequential", "https://example.com/")
+
+        assert ok.verdict == "allowed"
+        assert bad.verdict == "denied"
+        assert bad.reason_codes == ("HOST_NOT_ALLOWED",)
+        assert approval.verdict == "approval_required"
+
+        # Strictly side-effect free: no new pages, CDP commands, or audit events
+        assert browser.pages == []
+        assert len(transport.sent) == sent_before
+        assert len(browser.policy.audit.events()) == audit_before
+
+        page = browser.new_page()
+        with pytest.raises(HostNotAllowed) as exc_info:
+            page.goto("https://blocked.org/")
+        assert exc_info.value.error_code == bad.reason_codes[0]
