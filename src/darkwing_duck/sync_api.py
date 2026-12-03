@@ -21,6 +21,7 @@ from .exceptions import ConnectionClosedError, DarkwingDuckError
 from .input import AsyncKeyboard, AsyncMouse
 from .network import Response
 from .page import AsyncFrame, AsyncPage
+from .page.screenshot import ImageFormat
 from .policy import Policy
 
 _T = TypeVar("_T")
@@ -622,6 +623,29 @@ class Page(_SyncWrapper):
                 max_depth=max_depth,
                 max_nodes=max_nodes,
                 max_chars=max_chars,
+            )
+        )
+
+    def screenshot(
+        self,
+        *,
+        path: str | Path | None = None,
+        full_page: bool = False,
+        format: ImageFormat = "png",
+        quality: int | None = None,
+        overwrite: bool = False,
+        mask_sensitive: bool = True,
+        max_bytes: int | None = None,
+    ) -> bytes:
+        return self._portal.run(
+            self._async.screenshot(
+                path=path,
+                full_page=full_page,
+                format=format,
+                quality=quality,
+                overwrite=overwrite,
+                mask_sensitive=mask_sensitive,
+                max_bytes=max_bytes,
             )
         )
 

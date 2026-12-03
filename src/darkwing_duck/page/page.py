@@ -6,6 +6,7 @@ import asyncio
 import contextlib
 import re
 from collections.abc import Awaitable, Callable
+from pathlib import Path
 from typing import Any
 
 from ..audit import origin_from_url
@@ -25,6 +26,7 @@ from .accessibility import capture_accessibility_snapshot
 from .frame import AsyncFrame
 from .lifecycle import PageLifecycle
 from .navigation import NavigationController
+from .screenshot import ImageFormat, capture_screenshot
 
 
 class AsyncPage:
@@ -316,6 +318,38 @@ class AsyncPage:
             max_depth=max_depth,
             max_nodes=max_nodes,
             max_chars=eff_max_chars,
+        )
+
+    async def screenshot(
+        self,
+        *,
+        path: str | Path | None = None,
+        full_page: bool = False,
+        format: ImageFormat = "png",
+        quality: int | None = None,
+        overwrite: bool = False,
+        mask_sensitive: bool = True,
+        max_bytes: int | None = None,
+    ) -> bytes:
+        """Capture a bounded viewport or full-page screenshot (optionally writing to path)."""
+        url = self.url
+        self._policy.enforce_action(
+            "inspect",
+            origin=origin_from_url(url),
+            session_id=self._session.session_id,
+            target_id=self.target_id,
+        )
+        return await capture_screenshot(
+            self._session,
+            image_format=format,
+            quality=quality,
+            full_page=full_page,
+            path=path,
+            screenshot_dir=self._config.screenshot_dir,
+            overwrite=overwrite,
+            max_bytes=self._config.max_screenshot_bytes if max_bytes is None else max_bytes,
+            mask_sensitive=mask_sensitive,
+            sensitive_selectors=self._policy.sensitive_selectors,
         )
 
     async def wait_for_selector(

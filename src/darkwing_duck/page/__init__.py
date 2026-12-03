@@ -7,6 +7,7 @@ from .frame import AsyncFrame
 from .lifecycle import FrameInfo, PageLifecycle
 from .navigation import NavigationController
 from .page import AsyncPage
+from .screenshot import capture_screenshot, resolve_safe_screenshot_path
 
 __all__ = [
     "AsyncFrame",
@@ -16,4 +17,6 @@ __all__ = [
     "PageLifecycle",
     "build_accessibility_tree",
     "capture_accessibility_snapshot",
+    "capture_screenshot",
+    "resolve_safe_screenshot_path",
 ]
