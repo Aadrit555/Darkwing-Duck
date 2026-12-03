@@ -431,3 +431,147 @@ async def test_mcp_non_echoing_fill_consequential_approval_and_redacted_outputs(
     assert any(
         e["tool"] == "dom_click" and e["error_code"] == "APPROVAL_DENIED" for e in mcp_events
     )
+
+
+async def test_mcp_policy_evaluate_accessibility_screenshot_and_wait(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    shot_dir = tmp_path / "shots"
+    shot_dir.mkdir()
+    server = DarkwingMCPServer(
+        profile="restricted",
+        locked_allowed_hosts=["example.com"],
+        screenshot_dir=shot_dir,
+    )
+
+    # 1. policy_evaluate dry-run agrees with rules and writes ZERO audit events
+    audit_before = len(server._policy.audit.events())
+    ok_eval = await server.handle_message(
+        {
+            "jsonrpc": "2.0",
+            "id": 10,
+            "method": "tools/call",
+            "params": {
+                "name": "policy_evaluate",
+                "arguments": {"action": "navigate", "destination": "https://example.com/a?tok=x"},
+            },
+        }
+    )
+    assert ok_eval is not None and ok_eval["result"]["isError"] is False
+    ok_data = json.loads(ok_eval["result"]["content"][0]["text"])
+    assert ok_data["verdict"] == "allowed"
+    assert ok_data["evaluated_destination"] == "https://example.com"
+    assert len(server._policy.audit.events()) == audit_before
+
+    deny_eval = await server.handle_message(
+        {
+            "jsonrpc": "2.0",
+            "id": 11,
+            "method": "tools/call",
+            "params": {
+                "name": "policy_evaluate",
+                "arguments": {"action": "navigate", "destination": "http://127.0.0.1:8080/"},
+            },
+        }
+    )
+    assert deny_eval is not None and deny_eval["result"]["isError"] is False
+    assert json.loads(deny_eval["result"]["content"][0]["text"])["reason_codes"] == [
+        "PRIVATE_NETWORK_BLOCKED"
+    ]
+
+    class _FakePage:
+        target_id = "T-M3"
+        url = "https://example.com/app?secret=123"
+
+        async def accessibility_snapshot(self, **_kw: Any) -> dict[str, Any]:
+            return {
+                "url": "https://example.com/app?[REDACTED]",
+                "root": {"role": "RootWebArea", "name": "Bearer abc123456789"},
+                "node_count": 1,
+                "truncated": False,
+                "redacted": False,
+            }
+
+        async def screenshot(self, *, path: str | None = None, **_kw: Any) -> bytes:
+            data = b"\x89PNG\r\n\x1a\nOK"
+            if path is not None:
+                (shot_dir / path).write_bytes(data)
+            return data
+
+        async def wait_for_url(self, _pat: str, **_kw: Any) -> str:
+            return "https://example.com/done?token=s1"
+
+        async def wait_for_selector(self, _sel: str, **_kw: Any) -> None:
+            return None
+
+        async def wait_for_load_state(self, _state: str, **_kw: Any) -> None:
+            return None
+
+    async def _fake_resolve(_tid: Any = None) -> Any:
+        return _FakePage()
+
+    monkeypatch.setattr(server, "_resolve_page", _fake_resolve)
+
+    # 2. page_accessibility redacts nested secrets in output
+    ax_resp = await server.handle_message(
+        {
+            "jsonrpc": "2.0",
+            "id": 12,
+            "method": "tools/call",
+            "params": {"name": "page_accessibility", "arguments": {"max_nodes": 50}},
+        }
+    )
+    assert ax_resp is not None and ax_resp["result"]["isError"] is False
+    ax_text = ax_resp["result"]["content"][0]["text"]
+    assert "abc123456789" not in ax_text
+
+    # 3. page_screenshot returns text metadata + MCP image content block
+    shot_resp = await server.handle_message(
+        {
+            "jsonrpc": "2.0",
+            "id": 13,
+            "method": "tools/call",
+            "params": {
+                "name": "page_screenshot",
+                "arguments": {"path": "cap.png", "full_page": True},
+            },
+        }
+    )
+    assert shot_resp is not None and shot_resp["result"]["isError"] is False
+    blocks = shot_resp["result"]["content"]
+    assert len(blocks) == 2
+    assert blocks[1]["type"] == "image"
+    assert blocks[1]["mimeType"] == "image/png"
+    assert (shot_dir / "cap.png").is_file()
+
+    # Path arg rejected when operator did not configure screenshot_dir
+    unscoped = DarkwingMCPServer(profile="restricted", locked_allowed_hosts=["example.com"])
+    monkeypatch.setattr(unscoped, "_resolve_page", _fake_resolve)
+    path_denied = await unscoped.handle_message(
+        {
+            "jsonrpc": "2.0",
+            "id": 14,
+            "method": "tools/call",
+            "params": {"name": "page_screenshot", "arguments": {"path": "bad.png"}},
+        }
+    )
+    assert path_denied is not None and path_denied["result"]["isError"] is True
+    assert (
+        json.loads(path_denied["result"]["content"][0]["text"])["error_code"]
+        == "ACTION_NOT_ALLOWED"
+    )
+
+    # 4. page_wait handles url wait and redacts query string
+    wait_resp = await server.handle_message(
+        {
+            "jsonrpc": "2.0",
+            "id": 15,
+            "method": "tools/call",
+            "params": {"name": "page_wait", "arguments": {"url": "*/done*"}},
+        }
+    )
+    assert wait_resp is not None and wait_resp["result"]["isError"] is False
+    wait_data = json.loads(wait_resp["result"]["content"][0]["text"])
+    assert wait_data["status"] == "matched_url"
+    assert "token=s1" not in wait_data["url"]

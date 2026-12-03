@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import base64
 import contextlib
 import json
 import sys
@@ -10,13 +11,14 @@ import time
 import traceback
 from collections.abc import Awaitable, Callable, Mapping, Sequence
 from pathlib import Path
-from typing import Any
+from typing import Any, cast
 
 from . import __version__
 from .browser import AsyncBrowser
 from .browser.launcher import find_chromium_executable
 from .config import LaunchConfig
 from .exceptions import (
+    ActionNotAllowed,
     BrowserLaunchError,
     ChallengeEncountered,
     DarkwingDuckError,
@@ -25,6 +27,7 @@ from .exceptions import (
     RateLimited,
 )
 from .page import AsyncPage
+from .page.screenshot import ImageFormat
 from .policy import Policy
 from .security.network_rules import HostRule, parse_host_rule
 from .security.permissions import (
@@ -34,10 +37,17 @@ from .security.permissions import (
     PermissionLevel,
     PolicyProfile,
 )
-from .security.redaction import REDACTED, bound_text, is_sensitive_field
+from .security.redaction import (
+    REDACTED,
+    bound_text,
+    is_sensitive_field,
+    sanitize_url_summary,
+)
 
 _SUPPORTED_PROTOCOL_VERSIONS = ("2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05")
-_STATELESS_TOOLS = frozenset({"darkwing_doctor", "browser_status", "audit_summary"})
+_STATELESS_TOOLS = frozenset(
+    {"darkwing_doctor", "browser_status", "audit_summary", "policy_evaluate"}
+)
 
 _ToolFn = Callable[[dict[str, Any]], Awaitable[dict[str, Any]]]
 
@@ -217,6 +227,62 @@ _TOOL_DEFINITIONS: list[dict[str, Any]] = [
         "Return sanitized Darkwing-Duck audit summary and recent events (no secrets or queries).",
         {"limit": {"type": "integer", "default": 20}},
     ),
+    _tool_spec(
+        "policy_evaluate",
+        "Dry-run Policy.evaluate check without side effects, navigation, or browser mutation.",
+        {
+            "action": {"type": "string", "enum": list(ALL_ACTION_CATEGORIES)},
+            "destination": {"type": "string"},
+            "selector": {"type": "string"},
+            "target_id": {"type": "string"},
+            "summary": {"type": "string"},
+        },
+        required=["action"],
+    ),
+    _tool_spec(
+        "page_accessibility",
+        "Return a redacted, size-bounded CDP accessibility tree snapshot.",
+        {
+            "target_id": {"type": "string"},
+            "interesting_only": {"type": "boolean", "default": True},
+            "max_depth": {"type": "integer"},
+            "max_nodes": {"type": "integer", "default": 300},
+            "max_chars": {"type": "integer", "default": 16000},
+        },
+    ),
+    _tool_spec(
+        "page_screenshot",
+        "Capture a bounded viewport or full-page screenshot returned as MCP image content.",
+        {
+            "target_id": {"type": "string"},
+            "full_page": {"type": "boolean", "default": False},
+            "format": {
+                "type": "string",
+                "enum": ["png", "jpeg", "webp"],
+                "default": "png",
+            },
+            "quality": {"type": "integer"},
+            "path": {"type": "string"},
+            "overwrite": {"type": "boolean", "default": False},
+            "mask_sensitive": {"type": "boolean", "default": True},
+        },
+    ),
+    _tool_spec(
+        "page_wait",
+        "Wait for a URL pattern, DOM selector state, or page load state.",
+        {
+            "target_id": {"type": "string"},
+            "url": {"type": "string"},
+            "selector": {"type": "string"},
+            "state": {
+                "type": "string",
+                "enum": ["attached", "detached", "visible", "hidden"],
+                "default": "visible",
+            },
+            "load_state": {"type": "string", "enum": ["load", "domcontentloaded"]},
+            "timeout_ms": {"type": "number", "default": 5000.0},
+        },
+    ),
 ]
 
 _TOOL_ALLOWED_ARGS: dict[str, frozenset[str]] = {
@@ -232,6 +298,9 @@ _TOOL_ACTION_MAP: dict[str, ActionCategory] = {
     "page_navigate": "navigate",
     "page_history": "navigate",
     "page_state": "inspect",
+    "page_accessibility": "inspect",
+    "page_screenshot": "inspect",
+    "page_wait": "inspect",
     "dom_query": "inspect",
     "dom_click": "interact",
     "dom_fill": "fill_ordinary",
@@ -239,6 +308,7 @@ _TOOL_ACTION_MAP: dict[str, ActionCategory] = {
     "input_press": "interact",
     "input_scroll": "interact",
     "audit_summary": "observe",
+    "policy_evaluate": "observe",
 }
 
 
@@ -327,6 +397,10 @@ class DarkwingMCPServer:
             "input_press": self._tool_input_press,
             "input_scroll": self._tool_input_scroll,
             "audit_summary": self._tool_audit_summary,
+            "policy_evaluate": self._tool_policy_evaluate,
+            "page_accessibility": self._tool_page_accessibility,
+            "page_screenshot": self._tool_page_screenshot,
+            "page_wait": self._tool_page_wait,
         }
 
     async def handle_message(self, msg: dict[str, Any]) -> dict[str, Any] | None:
@@ -387,7 +461,7 @@ class DarkwingMCPServer:
 
             started_at = time.monotonic()
             tool_action = _TOOL_ACTION_MAP.get(tool_name, "interact")
-            should_audit = tool_name not in ("audit_summary", "darkwing_doctor")
+            should_audit = tool_name not in ("audit_summary", "darkwing_doctor", "policy_evaluate")
             try:
                 allowed_keys = _TOOL_ALLOWED_ARGS[tool_name]
                 unknown_keys = sorted(set(arguments.keys()) - allowed_keys)
@@ -402,7 +476,13 @@ class DarkwingMCPServer:
                 else:
                     async with self._tool_lock:
                         payload = await handler(arguments)
+                image_block = payload.pop("_mcp_image", None)
                 safe_payload, _ = self._policy.redactor.redact_data(payload)
+                content_blocks: list[dict[str, Any]] = [
+                    {"type": "text", "text": json.dumps(safe_payload, indent=2)}
+                ]
+                if isinstance(image_block, dict):
+                    content_blocks.append(image_block)
                 if should_audit:
                     self._record_mcp_audit(
                         tool_name=tool_name,
@@ -415,7 +495,7 @@ class DarkwingMCPServer:
                 return _jsonrpc_result(
                     msg_id,
                     {
-                        "content": [{"type": "text", "text": json.dumps(safe_payload, indent=2)}],
+                        "content": content_blocks,
                         "isError": False,
                     },
                 )
@@ -912,6 +992,111 @@ class DarkwingMCPServer:
             "summary": self._policy.audit.summary(),
             "recent_events": recent,
         }
+
+    async def _tool_policy_evaluate(self, args: dict[str, Any]) -> dict[str, Any]:
+        action_raw = str(args["action"])
+        if action_raw not in ALL_ACTION_CATEGORIES:
+            raise ValueError(f"Unsupported action category: {action_raw!r}")
+        action = action_raw
+        narrowed = (
+            self._browser._default_context._narrowed_hosts
+            if self._browser is not None
+            else None
+        )
+        decision = self._policy.evaluate(
+            action,
+            destination=args.get("destination"),
+            target_id=args.get("target_id"),
+            summary=str(args.get("summary") or ""),
+            selector=str(args.get("selector") or ""),
+            narrowed_hosts=narrowed,
+        )
+        return {
+            "verdict": decision.verdict,
+            "reason_codes": list(decision.reason_codes),
+            "reasons": list(decision.reasons),
+            "policy_profile": decision.policy_profile,
+            "evaluated_action": decision.evaluated_action,
+            "evaluated_destination": decision.evaluated_destination,
+        }
+
+    async def _tool_page_accessibility(self, args: dict[str, Any]) -> dict[str, Any]:
+        page = await self._resolve_page(args.get("target_id"))
+        raw_depth = args.get("max_depth")
+        max_depth = int(raw_depth) if raw_depth is not None else None
+        max_nodes = max(1, min(int(args.get("max_nodes", 300)), 1000))
+        max_chars = max(256, min(int(args.get("max_chars", 16000)), 32000))
+        return await page.accessibility_snapshot(
+            interesting_only=bool(args.get("interesting_only", True)),
+            max_depth=max_depth,
+            max_nodes=max_nodes,
+            max_chars=max_chars,
+        )
+
+    async def _tool_page_screenshot(self, args: dict[str, Any]) -> dict[str, Any]:
+        page = await self._resolve_page(args.get("target_id"))
+        raw_path = args.get("path")
+        if raw_path is not None and self._screenshot_dir is None:
+            raise ActionNotAllowed(
+                "MCP screenshot file output requires operator-configured --screenshot-dir",
+                reason_code="ACTION_NOT_ALLOWED",
+            )
+        fmt_raw = str(args.get("format", "png"))
+        if fmt_raw not in ("png", "jpeg", "webp"):
+            raise ValueError(f"Unsupported image format: {fmt_raw!r}")
+        fmt = cast(ImageFormat, fmt_raw)
+        quality = int(args["quality"]) if args.get("quality") is not None else None
+        full_page = bool(args.get("full_page", False))
+        img_bytes = await page.screenshot(
+            path=raw_path,
+            full_page=full_page,
+            format=fmt,
+            quality=quality,
+            overwrite=bool(args.get("overwrite", False)),
+            mask_sensitive=bool(args.get("mask_sensitive", True)),
+        )
+        b64 = base64.b64encode(img_bytes).decode("ascii")
+        meta: dict[str, Any] = {
+            "url": sanitize_url_summary(page.url),
+            "format": fmt,
+            "bytes": len(img_bytes),
+            "full_page": full_page,
+            "saved": raw_path is not None,
+            "_mcp_image": {
+                "type": "image",
+                "data": b64,
+                "mimeType": f"image/{fmt}",
+            },
+        }
+        return meta
+
+    async def _tool_page_wait(self, args: dict[str, Any]) -> dict[str, Any]:
+        page = await self._resolve_page(args.get("target_id"))
+        self._policy.enforce_action(
+            "inspect",
+            origin=page.url,
+            target_id=page.target_id,
+            source="mcp",
+            tool="page_wait",
+        )
+        timeout_ms = float(args.get("timeout_ms", 5000.0))
+        if timeout_ms <= 0 or timeout_ms > 60_000:
+            raise ValueError("timeout_ms must be between 0 and 60000")
+        timeout_s = timeout_ms / 1000.0
+
+        if args.get("url") is not None:
+            matched = await page.wait_for_url(str(args["url"]), timeout=timeout_s)
+            safe_url, _ = self._policy.redactor.redact_text(matched)
+            return {"status": "matched_url", "url": safe_url}
+        if args.get("selector") is not None:
+            state = str(args.get("state", "visible"))
+            await page.wait_for_selector(str(args["selector"]), state=state, timeout=timeout_s)
+            return {"status": "matched_selector", "selector": str(args["selector"]), "state": state}
+        if args.get("load_state") is not None:
+            load_state = str(args["load_state"])
+            await page.wait_for_load_state(load_state, timeout=timeout_s)
+            return {"status": "matched_load_state", "load_state": load_state}
+        raise ValueError("Specify 'url', 'selector', or 'load_state'")
 
     async def shutdown(self) -> None:
         if self._browser is not None:
