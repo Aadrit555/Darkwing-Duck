@@ -311,6 +311,7 @@ class AsyncPage:
         await self._monitor.close()
         self._events.emit("close", self)
         await self._events.close()
+        await self._session.close(ConnectionClosedError(f"Page {self.target_id!r} closed"))
 
     async def close(self) -> None:
         """Close this tab/page and release its CDP session and monitors."""

@@ -195,3 +195,57 @@ async def test_async_browser_matches_sync_behavior() -> None:
 
         with pytest.raises(HostNotAllowed):
             await page.goto("https://blocked.org/")
+
+
+def test_sync_page_isolation_idempotent_close_and_portal_cancellation() -> None:
+    policy = Policy(
+        allowed_hosts=["example.com"],
+        respect_robots=False,
+        requests_per_second=100.0,
+    )
+    browser = Browser.connect(
+        "ws://127.0.0.1:9222/devtools/browser/2",
+        policy=policy,
+        transport=_FakeSyncAsyncTransport(),
+    )
+    page_a = browser.new_page()
+    page_b = browser.new_page()
+
+    assert len(browser.pages) == 2
+    page_a.close()
+    page_a.close()  # idempotent
+    assert page_a.is_closed() is True
+
+    # Page B remains completely functional after closing Page A
+    resp_b = page_b.goto("https://example.com/")
+    assert resp_b is not None and resp_b.status == 200
+    assert page_b.title() == "Example Domain"
+
+    # Using closed page A raises ConnectionClosedError
+    from darkwing_duck.exceptions import ConnectionClosedError
+
+    with pytest.raises(ConnectionClosedError):
+        page_a.title()
+
+    # Pending call on portal when portal closes raises ConnectionClosedError cleanly
+    async def _hang() -> None:
+        await asyncio.sleep(5.0)
+
+    import threading
+
+    err_box: list[BaseException] = []
+
+    def _run_hanging() -> None:
+        try:
+            browser._portal.run(_hang())
+        except BaseException as exc:
+            err_box.append(exc)
+
+    worker = threading.Thread(target=_run_hanging, daemon=True)
+    worker.start()
+    browser.close()
+    browser.close()  # idempotent
+    worker.join(timeout=2.0)
+
+    assert len(err_box) == 1
+    assert isinstance(err_box[0], ConnectionClosedError)

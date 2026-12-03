@@ -68,12 +68,14 @@ class BrowserProcessManager:
             try:
                 await asyncio.to_thread(proc.wait, grace_seconds)
             except subprocess.TimeoutExpired:
-                proc.terminate()
+                with contextlib.suppress(OSError):
+                    proc.terminate()
                 try:
                     await asyncio.to_thread(proc.wait, 2.0)
                 except subprocess.TimeoutExpired:
-                    proc.kill()
-                    with contextlib.suppress(subprocess.TimeoutExpired):
+                    with contextlib.suppress(OSError):
+                        proc.kill()
+                    with contextlib.suppress(subprocess.TimeoutExpired, OSError):
                         await asyncio.to_thread(proc.wait, 2.0)
 
         if self._launched.stderr_file is not None:

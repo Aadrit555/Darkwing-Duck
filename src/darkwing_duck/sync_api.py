@@ -6,6 +6,7 @@ import asyncio
 import contextlib
 import threading
 from collections.abc import Callable, Coroutine, Sequence
+from concurrent.futures import CancelledError as FutureCancelledError
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from typing import Any, TypeVar
@@ -72,13 +73,17 @@ class _LoopPortal:
                 coro.close()
                 raise ConnectionClosedError("Browser event loop is closed")
             future = asyncio.run_coroutine_threadsafe(coro, self._loop)
-        return future.result()
+        try:
+            return future.result()
+        except FutureCancelledError as exc:
+            raise ConnectionClosedError("Browser event loop was closed") from exc
 
     def dispatch_callback(self, handler: Callable[[Any], Any], payload: Any) -> None:
         with self._lock:
             if self._closed:
                 return
-            self._callback_executor.submit(self._invoke_safe, handler, payload)
+            with contextlib.suppress(RuntimeError):
+                self._callback_executor.submit(self._invoke_safe, handler, payload)
 
     @staticmethod
     def _invoke_safe(handler: Callable[[Any], Any], payload: Any) -> None:
@@ -635,6 +640,7 @@ class Browser(_SyncWrapper):
     def __init__(self, async_browser: AsyncBrowser, portal: _LoopPortal) -> None:
         super().__init__(portal)
         self._async = async_browser
+        self._closed = False
 
     @classmethod
     def launch(
@@ -730,9 +736,13 @@ class Browser(_SyncWrapper):
         self._async.off(event, self._pop_handler(event, handler))
 
     def close(self) -> None:
+        if self._closed:
+            return
+        self._closed = True
         try:
-            self._portal.run(self._async.close())
-        except ConnectionClosedError:
+            if not self._portal._closed:
+                self._portal.run(self._async.close())
+        except (ConnectionClosedError, FutureCancelledError):
             pass
         finally:
             self._portal.close()
