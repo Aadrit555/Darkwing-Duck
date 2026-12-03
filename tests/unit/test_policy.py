@@ -14,9 +14,14 @@ from typing import Any
 import pytest
 
 from darkwing_duck.exceptions import (
+    ActionNotAllowed,
+    ApprovalRequiredError,
     HostNotAllowed,
+    PolicyConfigurationError,
+    PrivateNetworkBlocked,
     RobotsDenied,
     RobotsUnavailable,
+    SensitiveDataBlockedError,
     UnsupportedScheme,
 )
 from darkwing_duck.policy import Policy
@@ -224,3 +229,60 @@ def test_policy_robots_loopback_bypasses_http_proxy(monkeypatch: pytest.MonkeyPa
         policy = Policy(respect_robots=True, requests_per_second=100.0)
         policy.before_navigation(f"{srv.base_url}/")
         assert policy.audit.summary()["verdicts"] == {"allowed": 1}
+
+
+def test_restricted_profile_requires_allowlist_and_blocks_private_networks() -> None:
+    with pytest.raises(PolicyConfigurationError):
+        Policy(profile="restricted")
+    with pytest.raises(PolicyConfigurationError):
+        Policy(profile="restricted", allowed_hosts=[])
+
+    restricted = Policy(profile="restricted", allowed_hosts=["example.com", "*.example.org"])
+    assert restricted.allow_private_networks_effective is False
+    assert restricted.enforce_subresources is True
+
+    with pytest.raises(PrivateNetworkBlocked):
+        restricted.before_navigation("http://169.254.169.254/latest/meta-data/")
+
+    narrowed = restricted.narrow_hosts(["sub.example.org", "evil.net"])
+    assert narrowed is not None
+    assert [r.host_pattern for r in narrowed] == ["sub.example.org"]
+
+    with pytest.raises(ActionNotAllowed):
+        restricted.enforce_action("fill_ordinary", origin="https://example.com")
+    with pytest.raises(ApprovalRequiredError):
+        restricted.enforce_action("submit_consequential", origin="https://example.com")
+    with pytest.raises(SensitiveDataBlockedError):
+        restricted.enforce_action(
+            "fill_ordinary",
+            origin="https://example.com",
+            field_metadata={"type": "password"},
+        )
+
+    with pytest.warns(UserWarning, match="Development policy profile"):
+        dev_policy = Policy(profile="development")
+    assert dev_policy.allow_private_networks_effective is True
+
+
+def test_policy_evaluate_dry_run_is_side_effect_free() -> None:
+    policy = Policy(
+        profile="restricted",
+        allowed_hosts=["example.com"],
+        respect_robots=True,
+        requests_per_second=1.0,
+    )
+    ok = policy.evaluate("navigate", "https://example.com/home?secret=123")
+    assert ok.verdict == "allowed"
+    assert ok.evaluated_destination == "https://example.com"
+    assert "ACTION_PERMITTED" in ok.reason_codes
+
+    denied = policy.evaluate("navigate", "https://blocked.test/path")
+    assert denied.verdict == "denied"
+    assert denied.reason_codes == ("HOST_NOT_ALLOWED",)
+
+    pw = policy.evaluate("fill_ordinary", selector="input[type='password']")
+    assert pw.verdict == "denied"
+    assert pw.reason_codes == ("SENSITIVE_DATA_BLOCKED",)
+
+    # Side-effect free: dry-run wrote zero audit events
+    assert policy.audit.summary()["total_events"] == 0

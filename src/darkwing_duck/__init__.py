@@ -42,7 +42,8 @@ from .exceptions import (
     UnsupportedScheme,
 )
 from .network import RedirectHop, Request, Response
-from .policy import Policy
+from .policy import Policy, PolicyDecision
+from .security import PolicyProfile
 from .sync_api import (
     Browser,
     BrowserContext,
@@ -90,6 +91,8 @@ __all__ = [
     "Page",
     "Policy",
     "PolicyConfigurationError",
+    "PolicyDecision",
+    "PolicyProfile",
     "PolicyViolation",
     "PrivateNetworkBlocked",
     "RateLimited",

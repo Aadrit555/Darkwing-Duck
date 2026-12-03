@@ -234,6 +234,17 @@ def check_destination_network(
         )
 
     eff_port = _effective_port(scheme, raw_port)
+    literal_ip = parse_ip_literal(host)
+    if not allow_private_networks and literal_ip is not None and is_blocked_ip(literal_ip):
+        return DestinationCheck(
+            allowed=False,
+            reason_code="PRIVATE_NETWORK_BLOCKED",
+            reason=f"Private, loopback, or metadata IP blocked: {literal_ip}",
+            scheme=scheme,
+            host=host,
+            port=eff_port,
+        )
+
     if allowed_rules is not None and not any(
         rule.matches(host, eff_port) for rule in allowed_rules
     ):
@@ -246,50 +257,38 @@ def check_destination_network(
             port=eff_port,
         )
 
-    if not allow_private_networks:
-        literal_ip = parse_ip_literal(host)
-        if literal_ip is not None and is_blocked_ip(literal_ip):
-            return DestinationCheck(
-                allowed=False,
-                reason_code="PRIVATE_NETWORK_BLOCKED",
-                reason=f"Private, loopback, or metadata IP blocked: {literal_ip}",
-                scheme=scheme,
-                host=host,
-                port=eff_port,
-            )
+    if not allow_private_networks and check_dns and literal_ip is None:
+        lookup_port = eff_port or 443
+        try:
+            infos = socket.getaddrinfo(host, lookup_port, type=socket.SOCK_STREAM)
+        except OSError:
+            if fail_on_dns_error:
+                return DestinationCheck(
+                    allowed=False,
+                    reason_code="DNS_RESOLUTION_FAILED",
+                    reason=f"Failed to resolve destination host {host!r}",
+                    scheme=scheme,
+                    host=host,
+                    port=eff_port,
+                )
+            infos = []
 
-        if check_dns and literal_ip is None:
-            lookup_port = eff_port or 443
-            try:
-                infos = socket.getaddrinfo(host, lookup_port, type=socket.SOCK_STREAM)
-            except OSError:
-                if fail_on_dns_error:
-                    return DestinationCheck(
-                        allowed=False,
-                        reason_code="DNS_RESOLUTION_FAILED",
-                        reason=f"Failed to resolve destination host {host!r}",
-                        scheme=scheme,
-                        host=host,
-                        port=eff_port,
-                    )
-                infos = []
-
-            for info in infos:
-                addr = info[4][0]
-                if not isinstance(addr, str):
-                    continue
-                resolved_ip = parse_ip_literal(addr.split("%", 1)[0])
-                if resolved_ip is not None and is_blocked_ip(resolved_ip):
-                    return DestinationCheck(
-                        allowed=False,
-                        reason_code="PRIVATE_NETWORK_BLOCKED",
-                        reason=(
-                            f"Host {host!r} resolved to blocked private/metadata IP {resolved_ip}"
-                        ),
-                        scheme=scheme,
-                        host=host,
-                        port=eff_port,
-                    )
+        for info in infos:
+            addr = info[4][0]
+            if not isinstance(addr, str):
+                continue
+            resolved_ip = parse_ip_literal(addr.split("%", 1)[0])
+            if resolved_ip is not None and is_blocked_ip(resolved_ip):
+                return DestinationCheck(
+                    allowed=False,
+                    reason_code="PRIVATE_NETWORK_BLOCKED",
+                    reason=(
+                        f"Host {host!r} resolved to blocked private/metadata IP {resolved_ip}"
+                    ),
+                    scheme=scheme,
+                    host=host,
+                    port=eff_port,
+                )
 
     return DestinationCheck(
         allowed=True,
