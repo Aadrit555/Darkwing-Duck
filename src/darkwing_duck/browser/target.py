@@ -2,12 +2,14 @@
 
 from __future__ import annotations
 
+import contextlib
 from collections.abc import Callable
 from dataclasses import dataclass
 from typing import Any
 
 from ..cdp.connection import CDPConnection, CDPSession
 from ..cdp.events import EventDispatcher, EventHandler
+from ..exceptions import CDPError, ConnectionClosedError
 
 
 @dataclass
@@ -48,6 +50,10 @@ class TargetManager:
         self._conn = connection
         self._targets: dict[str, TargetInfo] = {}
         self._session_to_target: dict[str, str] = {}
+        self._target_sessions: dict[str, CDPSession] = {}
+        self._waiting_targets: dict[str, CDPSession] = {}
+        self._pending_create_count = 0
+        self._auto_attach_enabled = False
         self._events = EventDispatcher()
         self._enabled = False
 
@@ -57,11 +63,42 @@ class TargetManager:
         self._conn.on("Target.attachedToTarget", self._on_attached)
         self._conn.on("Target.detachedFromTarget", self._on_detached)
 
+    @property
+    def auto_attach_enabled(self) -> bool:
+        return self._auto_attach_enabled
+
+    @property
+    def has_pending_creates(self) -> bool:
+        return self._pending_create_count > 0
+
+    def get_session(self, target_id: str) -> CDPSession | None:
+        return self._target_sessions.get(target_id)
+
+    async def resume_if_waiting(self, target_id: str) -> None:
+        """Resume execution for a target paused by Target.setAutoAttach."""
+        session = self._waiting_targets.pop(target_id, None)
+        if session is None:
+            return
+        with contextlib.suppress(ConnectionClosedError, CDPError):
+            await session.send("Runtime.runIfWaitingForDebugger")
+
     async def enable(self) -> None:
-        """Enable Target domain discovery on the browser CDP connection."""
+        """Enable Target domain discovery and pause-on-start auto-attach."""
         if self._enabled:
             return
         await self._conn.send("Target.setDiscoverTargets", {"discover": True})
+        try:
+            await self._conn.send(
+                "Target.setAutoAttach",
+                {
+                    "autoAttach": True,
+                    "waitForDebuggerOnStart": True,
+                    "flatten": True,
+                },
+            )
+            self._auto_attach_enabled = True
+        except CDPError:
+            self._auto_attach_enabled = False
         self._enabled = True
 
     def on(self, event: str, handler: EventHandler) -> EventHandler:
@@ -134,7 +171,11 @@ class TargetManager:
                 params["width"] = width
             if height is not None:
                 params["height"] = height
-        res = await self._conn.send("Target.createTarget", params)
+        self._pending_create_count += 1
+        try:
+            res = await self._conn.send("Target.createTarget", params)
+        finally:
+            self._pending_create_count = max(0, self._pending_create_count - 1)
         target_id = str(res["targetId"])
         if target_id not in self._targets:
             self._targets[target_id] = TargetInfo(
@@ -147,15 +188,22 @@ class TargetManager:
 
     async def attach_to_target(self, target_id: str) -> CDPSession:
         """Attach a flat CDP session to target_id and return the bound CDPSession."""
+        existing = self._target_sessions.get(target_id)
+        if existing is not None and not existing.is_closed:
+            if target_id in self._targets:
+                self._targets[target_id].attached = True
+            return existing
         res = await self._conn.send(
             "Target.attachToTarget",
             {"targetId": target_id, "flatten": True},
         )
         session_id = str(res["sessionId"])
         self._session_to_target[session_id] = target_id
+        session = self._conn.create_session(session_id)
+        self._target_sessions[target_id] = session
         if target_id in self._targets:
             self._targets[target_id].attached = True
-        return self._conn.create_session(session_id)
+        return session
 
     async def activate_target(self, target_id: str) -> None:
         """Focus / switch to target_id."""
@@ -186,19 +234,26 @@ class TargetManager:
         target_id = params.get("targetId")
         if not isinstance(target_id, str):
             return
+        self._target_sessions.pop(target_id, None)
+        self._waiting_targets.pop(target_id, None)
         removed = self._targets.pop(target_id, None)
         self._events.emit("target_destroyed", target_id if removed is None else removed)
 
     def _on_attached(self, params: dict[str, Any]) -> None:
         session_id = params.get("sessionId")
         raw_info = params.get("targetInfo")
+        waiting = bool(params.get("waitingForDebugger", False))
         if isinstance(session_id, str) and isinstance(raw_info, dict) and "targetId" in raw_info:
             info = TargetInfo.from_cdp(raw_info)
             info.attached = True
             self._targets[info.target_id] = info
             self._session_to_target[session_id] = info.target_id
             session = self._conn.create_session(session_id)
+            self._target_sessions[info.target_id] = session
+            if waiting:
+                self._waiting_targets[info.target_id] = session
             self._events.emit("attached", (session, info))
+            self._events.emit("auto_attached", (session, info, waiting))
 
     def _on_detached(self, params: dict[str, Any]) -> None:
         session_id = params.get("sessionId")
@@ -207,6 +262,13 @@ class TargetManager:
         target_id = self._session_to_target.pop(session_id, None)
         if target_id and target_id in self._targets:
             self._targets[target_id].attached = False
+        if target_id:
+            session = self._target_sessions.get(target_id)
+            if session is not None and session.session_id == session_id:
+                self._target_sessions.pop(target_id, None)
+            waiting_session = self._waiting_targets.get(target_id)
+            if waiting_session is not None and waiting_session.session_id == session_id:
+                self._waiting_targets.pop(target_id, None)
         self._events.emit("detached", (session_id, target_id))
 
     async def close(self) -> None:

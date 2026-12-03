@@ -159,4 +159,31 @@ async def test_browser_closes_disallowed_popup_and_enforces_resource_limits() ->
     ]
     assert "POPUP-1" in closed_ids
 
+    # Auto-attached popup paused at startup is closed without calling runIfWaitingForDebugger
+    transport._push(
+        {
+            "method": "Target.attachedToTarget",
+            "params": {
+                "sessionId": "S-POP-WAIT",
+                "waitingForDebugger": True,
+                "targetInfo": {
+                    "targetId": "POPUP-WAIT",
+                    "type": "page",
+                    "url": "https://evil.org/paused",
+                    "openerId": "T-1",
+                },
+            },
+        }
+    )
+    await asyncio.sleep(0.05)
+    assert any(
+        c["method"] == "Target.closeTarget" and c["params"]["targetId"] == "POPUP-WAIT"
+        for c in transport.sent
+    )
+    assert not any(
+        c["method"] == "Runtime.runIfWaitingForDebugger"
+        and c.get("sessionId") == "S-POP-WAIT"
+        for c in transport.sent
+    )
+
     await browser.close()

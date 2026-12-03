@@ -7,15 +7,18 @@ import contextlib
 import ipaddress
 import socket
 from dataclasses import dataclass, field
+from typing import TYPE_CHECKING
 from urllib.parse import urlsplit
 
-from ..policy import Policy
 from .network_rules import (
     check_destination_network,
     is_blocked_ip,
     normalize_host,
     parse_ip_literal,
 )
+
+if TYPE_CHECKING:
+    from ..policy import Policy
 
 _HOP_BY_HOP_HEADERS = frozenset(
     {

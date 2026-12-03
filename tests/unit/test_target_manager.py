@@ -41,6 +41,10 @@ class _FakeTransport:
                     },
                 }
             )
+        elif method == "Target.setAutoAttach":
+            self._push({"id": cmd_id, "result": {}})
+        elif method == "Runtime.runIfWaitingForDebugger":
+            self._push({"id": cmd_id, "sessionId": req.get("sessionId"), "result": {}})
         elif method == "Target.createBrowserContext":
             self._push({"id": cmd_id, "result": {"browserContextId": "CTX-1"}})
         elif method == "Target.createTarget":
@@ -122,5 +126,51 @@ async def test_target_manager_discovery_context_attach_and_destroy() -> None:
     assert len(destroyed_events) == 1
 
     await manager.dispose_browser_context(ctx_id)
+    await manager.close()
+    await conn.close()
+
+
+async def test_target_manager_auto_attach_reuses_session_and_resumes() -> None:
+    transport = _FakeTransport()
+    conn = CDPConnection(transport)
+    conn.start()
+    manager = TargetManager(conn)
+    await manager.enable()
+    assert manager.auto_attach_enabled is True
+
+    auto_events: list[tuple[Any, TargetInfo, bool]] = []
+    manager.on("auto_attached", auto_events.append)
+
+    transport._push(
+        {
+            "method": "Target.attachedToTarget",
+            "params": {
+                "sessionId": "S-AUTO-1",
+                "waitingForDebugger": True,
+                "targetInfo": {
+                    "targetId": "T-AUTO-1",
+                    "type": "page",
+                    "url": "https://example.com/popup",
+                    "openerId": "T-INITIAL",
+                },
+            },
+        }
+    )
+    await asyncio.sleep(0.02)
+
+    assert len(auto_events) == 1
+    assert auto_events[0][2] is True
+    assert manager.get_session("T-AUTO-1") is not None
+
+    reused = await manager.attach_to_target("T-AUTO-1")
+    assert reused.session_id == "S-AUTO-1"
+    assert not any(c["method"] == "Target.attachToTarget" for c in transport.sent)
+
+    await manager.resume_if_waiting("T-AUTO-1")
+    assert any(
+        c["method"] == "Runtime.runIfWaitingForDebugger" and c.get("sessionId") == "S-AUTO-1"
+        for c in transport.sent
+    )
+
     await manager.close()
     await conn.close()

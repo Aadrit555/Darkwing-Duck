@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import contextlib
 from typing import Any
 
@@ -36,6 +37,7 @@ class AsyncBrowserContext:
         self._narrowed_hosts = narrowed_hosts
         self._page_count_fn = page_count_fn
         self._pages: dict[str, AsyncPage] = {}
+        self._attaching: dict[str, asyncio.Lock] = {}
         self._events = EventDispatcher()
         self._closed = False
 
@@ -90,6 +92,7 @@ class AsyncBrowserContext:
         await page.initialize()
         self._pages[target_id] = page
         self._events.emit("page", page)
+        await self._targets.resume_if_waiting(target_id)
 
         if url != "about:blank":
             await page.goto(url)
@@ -98,21 +101,29 @@ class AsyncBrowserContext:
     async def _attach_existing_target(self, target_id: str) -> AsyncPage:
         existing = self._pages.get(target_id)
         if existing is not None and not existing.is_closed():
+            await self._targets.resume_if_waiting(target_id)
             return existing
-        session = await self._targets.attach_to_target(target_id)
-        page = AsyncPage(
-            target_id,
-            session,
-            self._policy,
-            config=self._config,
-            close_target_fn=self._close_page_target,
-            activate_target_fn=self._targets.activate_target,
-            narrowed_hosts=self._narrowed_hosts,
-        )
-        await page.initialize()
-        self._pages[target_id] = page
-        self._events.emit("page", page)
-        return page
+        lock = self._attaching.setdefault(target_id, asyncio.Lock())
+        async with lock:
+            existing = self._pages.get(target_id)
+            if existing is not None and not existing.is_closed():
+                await self._targets.resume_if_waiting(target_id)
+                return existing
+            session = await self._targets.attach_to_target(target_id)
+            page = AsyncPage(
+                target_id,
+                session,
+                self._policy,
+                config=self._config,
+                close_target_fn=self._close_page_target,
+                activate_target_fn=self._targets.activate_target,
+                narrowed_hosts=self._narrowed_hosts,
+            )
+            await page.initialize()
+            self._pages[target_id] = page
+            self._events.emit("page", page)
+            await self._targets.resume_if_waiting(target_id)
+            return page
 
     async def _close_page_target(self, target_id: str) -> None:
         self._pages.pop(target_id, None)
@@ -120,6 +131,7 @@ class AsyncBrowserContext:
             await self._targets.close_target(target_id)
 
     async def _handle_target_destroyed(self, target_id: str) -> None:
+        self._attaching.pop(target_id, None)
         page = self._pages.pop(target_id, None)
         if page is not None:
             await page._mark_closed()
