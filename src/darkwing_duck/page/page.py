@@ -8,6 +8,7 @@ import re
 from collections.abc import Awaitable, Callable
 from typing import Any
 
+from ..audit import origin_from_url
 from ..cdp.connection import CDPSession
 from ..cdp.events import EventDispatcher, EventHandler
 from ..config import LaunchConfig
@@ -20,6 +21,7 @@ from ..network.monitor import NetworkMonitor, matches_url_pattern
 from ..network.response import Response
 from ..policy import Policy
 from ..security.network_rules import HostRule
+from .accessibility import capture_accessibility_snapshot
 from .frame import AsyncFrame
 from .lifecycle import PageLifecycle
 from .navigation import NavigationController
@@ -263,6 +265,33 @@ class AsyncPage:
 
     async def query_selector_all(self, selector: str) -> list[AsyncElementHandle]:
         return await self.main_frame.query_selector_all(selector)
+
+    async def accessibility_snapshot(
+        self,
+        *,
+        interesting_only: bool = True,
+        max_depth: int | None = None,
+        max_nodes: int = 500,
+        max_chars: int | None = None,
+    ) -> dict[str, Any]:
+        """Return a redacted, size-bounded CDP Accessibility tree snapshot."""
+        url = self.url
+        self._policy.enforce_action(
+            "inspect",
+            origin=origin_from_url(url),
+            session_id=self._session.session_id,
+            target_id=self.target_id,
+        )
+        eff_max_chars = self._config.max_output_chars if max_chars is None else max_chars
+        return await capture_accessibility_snapshot(
+            self._session,
+            policy=self._policy,
+            url=url,
+            interesting_only=interesting_only,
+            max_depth=max_depth,
+            max_nodes=max_nodes,
+            max_chars=eff_max_chars,
+        )
 
     async def wait_for_selector(
         self,

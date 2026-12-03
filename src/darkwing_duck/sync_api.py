@@ -558,6 +558,23 @@ class Page(_SyncWrapper):
         handles = self._portal.run(self._async.query_selector_all(selector))
         return [ElementHandle(h, self._portal) for h in handles]
 
+    def accessibility_snapshot(
+        self,
+        *,
+        interesting_only: bool = True,
+        max_depth: int | None = None,
+        max_nodes: int = 500,
+        max_chars: int | None = None,
+    ) -> dict[str, Any]:
+        return self._portal.run(
+            self._async.accessibility_snapshot(
+                interesting_only=interesting_only,
+                max_depth=max_depth,
+                max_nodes=max_nodes,
+                max_chars=max_chars,
+            )
+        )
+
     def wait_for_selector(
         self,
         selector: str,
