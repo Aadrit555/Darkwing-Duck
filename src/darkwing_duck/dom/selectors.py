@@ -86,21 +86,20 @@ async def query_selector_count(
     return int(val or 0)
 
 
-async def query_selector_object_ids(
+async def evaluate_object_ids(
     session: CDPSession,
-    selector: str,
+    expression: str,
     *,
     context_id: int | None = None,
+    selector: str | None = None,
 ) -> list[str]:
-    """Resolve all matching DOM nodes into Runtime RemoteObject IDs."""
-    clean = validate_css_selector(selector)
-    expr = f"Array.from(document.querySelectorAll({json.dumps(clean)}))"
+    """Evaluate a JS expression returning an array of DOM nodes into RemoteObject IDs."""
     arr_obj = await evaluate_js(
         session,
-        expr,
+        expression,
         context_id=context_id,
         return_by_value=False,
-        selector=clean,
+        selector=selector,
     )
     array_id = arr_obj.get("objectId") if isinstance(arr_obj, dict) else None
     if not isinstance(array_id, str) or not array_id:
@@ -124,3 +123,20 @@ async def query_selector_object_ids(
     finally:
         with contextlib.suppress(Exception):
             await session.send("Runtime.releaseObject", {"objectId": array_id})
+
+
+async def query_selector_object_ids(
+    session: CDPSession,
+    selector: str,
+    *,
+    context_id: int | None = None,
+) -> list[str]:
+    """Resolve all matching DOM nodes into Runtime RemoteObject IDs."""
+    clean = validate_css_selector(selector)
+    expr = f"Array.from(document.querySelectorAll({json.dumps(clean)}))"
+    return await evaluate_object_ids(
+        session,
+        expr,
+        context_id=context_id,
+        selector=clean,
+    )

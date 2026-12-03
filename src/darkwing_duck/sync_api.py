@@ -425,6 +425,31 @@ class Frame(_SyncWrapper):
     def locator(self, selector: str) -> Locator:
         return Locator(self._async.locator(selector), self._portal)
 
+    def get_by_role(
+        self,
+        role: str,
+        *,
+        name: str | re.Pattern[str] | None = None,
+        exact: bool = False,
+    ) -> Locator:
+        return Locator(self._async.get_by_role(role, name=name, exact=exact), self._portal)
+
+    def get_by_label(
+        self,
+        text: str | re.Pattern[str],
+        *,
+        exact: bool = False,
+    ) -> Locator:
+        return Locator(self._async.get_by_label(text, exact=exact), self._portal)
+
+    def get_by_text(
+        self,
+        text: str | re.Pattern[str],
+        *,
+        exact: bool = False,
+    ) -> Locator:
+        return Locator(self._async.get_by_text(text, exact=exact), self._portal)
+
     def query_selector(self, selector: str) -> ElementHandle | None:
         handle = self._portal.run(self._async.query_selector(selector))
         return ElementHandle(handle, self._portal) if handle is not None else None
@@ -549,6 +574,31 @@ class Page(_SyncWrapper):
 
     def locator(self, selector: str) -> Locator:
         return Locator(self._async.locator(selector), self._portal)
+
+    def get_by_role(
+        self,
+        role: str,
+        *,
+        name: str | re.Pattern[str] | None = None,
+        exact: bool = False,
+    ) -> Locator:
+        return Locator(self._async.get_by_role(role, name=name, exact=exact), self._portal)
+
+    def get_by_label(
+        self,
+        text: str | re.Pattern[str],
+        *,
+        exact: bool = False,
+    ) -> Locator:
+        return Locator(self._async.get_by_label(text, exact=exact), self._portal)
+
+    def get_by_text(
+        self,
+        text: str | re.Pattern[str],
+        *,
+        exact: bool = False,
+    ) -> Locator:
+        return Locator(self._async.get_by_text(text, exact=exact), self._portal)
 
     def query_selector(self, selector: str) -> ElementHandle | None:
         handle = self._portal.run(self._async.query_selector(selector))

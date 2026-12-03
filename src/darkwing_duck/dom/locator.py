@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import time
 from collections.abc import Awaitable, Callable, Sequence
 from typing import TYPE_CHECKING, Any
@@ -46,6 +47,7 @@ class AsyncLocator:
         action_runner: ActionRunner | None = None,
         policy: Policy | None = None,
         origin_fn: Callable[[], str] | None = None,
+        resolve_ids_fn: Callable[[], Awaitable[list[str]]] | None = None,
     ) -> None:
         self._ctx = query_context
         self._selector = validate_css_selector(selector)
@@ -57,6 +59,7 @@ class AsyncLocator:
         self._action_runner = action_runner
         self._policy = policy
         self._origin_fn = origin_fn
+        self._resolve_ids_fn = resolve_ids_fn
 
     def _current_origin(self) -> str:
         return self._origin_fn() if self._origin_fn is not None else ""
@@ -82,6 +85,7 @@ class AsyncLocator:
             action_runner=self._action_runner,
             policy=self._policy,
             origin_fn=self._origin_fn,
+            resolve_ids_fn=self._resolve_ids_fn,
         )
 
     def nth(self, index: int) -> AsyncLocator:
@@ -98,9 +102,16 @@ class AsyncLocator:
             action_runner=self._action_runner,
             policy=self._policy,
             origin_fn=self._origin_fn,
+            resolve_ids_fn=self._resolve_ids_fn,
         )
 
     async def count(self) -> int:
+        if self._resolve_ids_fn is not None:
+            obj_ids = await self._resolve_ids_fn()
+            for obj_id in obj_ids:
+                with contextlib.suppress(Exception):
+                    await self._ctx.session.send("Runtime.releaseObject", {"objectId": obj_id})
+            return len(obj_ids)
         return await query_selector_count(
             self._ctx.session,
             self._selector,
@@ -108,11 +119,14 @@ class AsyncLocator:
         )
 
     async def element_handles(self) -> list[AsyncElementHandle]:
-        obj_ids = await query_selector_object_ids(
-            self._ctx.session,
-            self._selector,
-            context_id=self._ctx.execution_context_id,
-        )
+        if self._resolve_ids_fn is not None:
+            obj_ids = await self._resolve_ids_fn()
+        else:
+            obj_ids = await query_selector_object_ids(
+                self._ctx.session,
+                self._selector,
+                context_id=self._ctx.execution_context_id,
+            )
         return [
             AsyncElementHandle(
                 self._ctx.session,

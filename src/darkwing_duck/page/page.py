@@ -260,6 +260,31 @@ class AsyncPage:
     def locator(self, selector: str) -> AsyncLocator:
         return self.main_frame.locator(selector)
 
+    def get_by_role(
+        self,
+        role: str,
+        *,
+        name: str | re.Pattern[str] | None = None,
+        exact: bool = False,
+    ) -> AsyncLocator:
+        return self.main_frame.get_by_role(role, name=name, exact=exact)
+
+    def get_by_label(
+        self,
+        text: str | re.Pattern[str],
+        *,
+        exact: bool = False,
+    ) -> AsyncLocator:
+        return self.main_frame.get_by_label(text, exact=exact)
+
+    def get_by_text(
+        self,
+        text: str | re.Pattern[str],
+        *,
+        exact: bool = False,
+    ) -> AsyncLocator:
+        return self.main_frame.get_by_text(text, exact=exact)
+
     async def query_selector(self, selector: str) -> AsyncElementHandle | None:
         return await self.main_frame.query_selector(selector)
 
