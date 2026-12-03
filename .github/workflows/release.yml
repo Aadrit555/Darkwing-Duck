@@ -1,0 +1,49 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+
+permissions:
+  contents: write
+
+jobs:
+  build-and-publish:
+    name: Build Wheel & Sdist
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+
+      - name: Install build and test tools
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install -e ".[dev]" build
+
+      - name: Verify lint, types, and unit security tests
+        run: |
+          ruff check src tests examples docs/examples
+          mypy src examples/sync_example.py examples/async_example.py docs/examples
+          pytest -q tests/unit tests/security/test_policy_and_mcp_security.py
+
+      - name: Build distributions
+        run: python -m build
+
+      - name: Smoke-test isolated wheel install
+        run: |
+          python -m venv .release-smoke
+          .release-smoke/bin/python -m pip install dist/*.whl
+          .release-smoke/bin/darkwing-duck --version
+          .release-smoke/bin/python -c "import darkwing_duck; print(darkwing_duck.__version__)"
+
+      - name: Create GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          files: |
+            dist/*.whl
+            dist/*.tar.gz
+          generate_release_notes: true

@@ -4,7 +4,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "darkwing-duck"
-version = "0.1.0"
+version = "1.0.0"
 description = "A policy-first native CDP Chromium browser automation library."
 readme = "README.md"
 license = { file = "LICENSE" }
@@ -13,7 +13,7 @@ authors = [
     { name = "Darkwing-Duck Contributors" },
 ]
 classifiers = [
-    "Development Status :: 3 - Alpha",
+    "Development Status :: 5 - Production/Stable",
     "Intended Audience :: Developers",
     "License :: OSI Approved :: MIT License",
     "Programming Language :: Python :: 3",
@@ -40,6 +40,11 @@ dev = [
 
 [project.scripts]
 darkwing-duck = "darkwing_duck.cli:main"
+
+[project.urls]
+Homepage = "https://github.com/Aadrit555/Darkwing-Duck"
+Repository = "https://github.com/Aadrit555/Darkwing-Duck"
+Issues = "https://github.com/Aadrit555/Darkwing-Duck/issues"
 
 [tool.hatch.build.targets.wheel]
 packages = ["src/darkwing_duck"]

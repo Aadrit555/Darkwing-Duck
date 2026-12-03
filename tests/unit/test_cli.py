@@ -10,6 +10,7 @@ from pathlib import Path
 import pytest
 
 import darkwing_duck.cli as cli_mod
+from darkwing_duck import __version__
 from darkwing_duck.audit import AuditLog
 from darkwing_duck.cli import main
 from darkwing_duck.mcp_server import DarkwingMCPServer
@@ -74,7 +75,7 @@ def test_cli_module_entrypoint_and_script(tmp_path: Path) -> None:
         check=False,
     )
     assert ver.returncode == 0
-    assert "0.1.0" in ver.stdout
+    assert __version__ in ver.stdout
 
 
 def test_cli_doctor_reports_found_and_missing_executable(
