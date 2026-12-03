@@ -11,11 +11,21 @@ from ..audit import origin_from_url
 from ..cdp.connection import CDPSession
 from ..cdp.events import EventDispatcher
 from ..classify import Verdict, classify_response, detect_challenge_markup
-from ..exceptions import CDPError, ChallengeEncountered, ConnectionClosedError, PolicyViolation
+from ..exceptions import (
+    CDPError,
+    ChallengeEncountered,
+    ConnectionClosedError,
+    HostNotAllowed,
+    PolicyViolation,
+    PrivateNetworkBlocked,
+    UnsupportedScheme,
+)
 from ..policy import Policy
+from ..security.network_rules import HostRule, check_destination_network
 from .response import RedirectHop, Request, Response, normalize_headers
 
 _MAX_TRACKED_REQUESTS = 512
+_WEBSOCKET_SCHEMES: tuple[str, ...] = ("ws", "wss", "http", "https")
 
 
 class NetworkMonitor:
@@ -26,11 +36,18 @@ class NetworkMonitor:
         session: CDPSession,
         policy: Policy,
         dispatcher: EventDispatcher | None = None,
+        *,
+        target_id: str | None = None,
+        source: str = "python",
+        narrowed_hosts: tuple[HostRule, ...] | None = None,
     ) -> None:
         self._session = session
         self._policy = policy
         self._events = dispatcher if dispatcher is not None else EventDispatcher()
         self._owns_dispatcher = dispatcher is None
+        self._target_id = target_id
+        self._source = source
+        self._narrowed_hosts = narrowed_hosts
         self._enabled = False
 
         self._requests: dict[str, Request] = {}
@@ -40,6 +57,7 @@ class NetworkMonitor:
         self._loader_order: deque[str] = deque()
 
         self._blocked_errors: deque[PolicyViolation] = deque()
+        self._blocked_subresources: list[str] = []
         self.last_navigation_verdict: Verdict | None = None
         self.last_navigation_response: Response | None = None
         self.last_navigation_failure: str | None = None
@@ -48,24 +66,34 @@ class NetworkMonitor:
         self._session.on("Network.requestWillBeSent", self._on_request_will_be_sent)
         self._session.on("Network.responseReceived", self._on_response_received)
         self._session.on("Network.loadingFailed", self._on_loading_failed)
+        self._session.on("Network.webSocketCreated", self._on_websocket_created)
+
+    def set_narrowed_hosts(self, narrowed_hosts: tuple[HostRule, ...] | None) -> None:
+        """Update effective narrowed allowlist rules for subsequent network checks."""
+        self._narrowed_hosts = narrowed_hosts
+
+    @property
+    def blocked_subresources(self) -> list[str]:
+        return list(self._blocked_subresources)
 
     async def enable(self) -> None:
-        """Enable Network observation and Document-stage Fetch interception."""
+        """Enable Network observation and CDP Fetch interception."""
         if self._enabled:
             return
         await self._session.send("Network.enable")
-        await self._session.send(
-            "Fetch.enable",
-            {
-                "patterns": [
-                    {
-                        "urlPattern": "*",
-                        "resourceType": "Document",
-                        "requestStage": "Request",
-                    }
-                ]
-            },
-        )
+        if self._policy.enforce_subresources:
+            patterns: list[dict[str, str]] = [
+                {"urlPattern": "*", "requestStage": "Request"}
+            ]
+        else:
+            patterns = [
+                {
+                    "urlPattern": "*",
+                    "resourceType": "Document",
+                    "requestStage": "Request",
+                }
+            ]
+        await self._session.send("Fetch.enable", {"patterns": patterns})
         self._enabled = True
 
     def clear_turn_state(self) -> None:
@@ -118,18 +146,102 @@ class NetworkMonitor:
         url = str(req_data.get("url", ""))
         resource_type = str(params.get("resourceType", ""))
 
-        if resource_type != "Document":
+        if resource_type == "Document":
+            try:
+                await asyncio.to_thread(
+                    self._policy.before_navigation,
+                    url,
+                    narrowed_hosts=self._narrowed_hosts,
+                    session_id=self._session.session_id,
+                    target_id=self._target_id,
+                    source=self._source,
+                )
+            except PolicyViolation as exc:
+                self._blocked_errors.append(exc)
+                await self._safe_fail_fetch(fetch_id)
+                return
             await self._safe_continue_fetch(fetch_id)
             return
 
-        try:
-            await asyncio.to_thread(self._policy.before_navigation, url)
-        except PolicyViolation as exc:
-            self._blocked_errors.append(exc)
+        if not self._policy.enforce_subresources:
+            await self._safe_continue_fetch(fetch_id)
+            return
+
+        allowed_schemes: tuple[str, ...] = (
+            _WEBSOCKET_SCHEMES if resource_type == "WebSocket" else ("http", "https")
+        )
+        rules = (
+            self._narrowed_hosts
+            if self._narrowed_hosts is not None
+            else self._policy._host_rules
+        )
+        net = await asyncio.to_thread(
+            check_destination_network,
+            url,
+            allowed_rules=rules,
+            allowed_schemes=allowed_schemes,
+            allow_private_networks=self._policy.allow_private_networks_effective,
+            check_dns=self._policy.check_dns,
+            fail_on_dns_error=self._policy.fail_on_dns_error,
+        )
+        if not net.allowed:
+            origin = origin_from_url(url)
+            self._blocked_subresources.append(origin or url.split(":", 1)[0])
+            self._policy.audit.record(
+                "subresource_blocked",
+                origin=origin,
+                verdict=net.reason_code.lower(),
+                detail=f"{resource_type}: {net.reason}",
+                action="navigate",
+                session_id=self._session.session_id,
+                target_id=self._target_id,
+                source=self._source,
+                reason_codes=[net.reason_code],
+                outcome="denied",
+                error_code=net.reason_code,
+            )
             await self._safe_fail_fetch(fetch_id)
             return
 
         await self._safe_continue_fetch(fetch_id)
+
+    def _on_websocket_created(self, params: dict[str, Any]) -> None:
+        url = str(params.get("url", ""))
+        if not url:
+            return
+        rules = (
+            self._narrowed_hosts
+            if self._narrowed_hosts is not None
+            else self._policy._host_rules
+        )
+        net = check_destination_network(
+            url,
+            allowed_rules=rules,
+            allowed_schemes=_WEBSOCKET_SCHEMES,
+            allow_private_networks=self._policy.allow_private_networks_effective,
+            check_dns=False,
+        )
+        origin = origin_from_url(url)
+        self._policy.audit.record(
+            "websocket_created",
+            origin=origin,
+            verdict="allowed" if net.allowed else net.reason_code.lower(),
+            detail=net.reason if not net.allowed else "",
+            action="navigate",
+            session_id=self._session.session_id,
+            target_id=self._target_id,
+            source=self._source,
+            reason_codes=[net.reason_code],
+            outcome="observed" if net.allowed else "denied",
+            error_code=None if net.allowed else net.reason_code,
+        )
+        if not net.allowed and self._policy.enforce_subresources:
+            if net.reason_code == "UNSUPPORTED_SCHEME":
+                self._blocked_errors.append(UnsupportedScheme(net.reason, origin=origin))
+            elif net.reason_code == "PRIVATE_NETWORK_BLOCKED":
+                self._blocked_errors.append(PrivateNetworkBlocked(net.reason, origin=origin))
+            else:
+                self._blocked_errors.append(HostNotAllowed(net.reason, origin=origin))
 
     async def _safe_continue_fetch(self, fetch_id: str) -> None:
         with contextlib.suppress(ConnectionClosedError, CDPError):
@@ -263,5 +375,6 @@ class NetworkMonitor:
         self._session.off("Network.requestWillBeSent", self._on_request_will_be_sent)
         self._session.off("Network.responseReceived", self._on_response_received)
         self._session.off("Network.loadingFailed", self._on_loading_failed)
+        self._session.off("Network.webSocketCreated", self._on_websocket_created)
         if self._owns_dispatcher:
             await self._events.close()

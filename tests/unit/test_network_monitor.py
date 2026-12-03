@@ -10,7 +10,12 @@ import pytest
 
 from darkwing_duck.cdp.connection import CDPConnection, CDPSession
 from darkwing_duck.cdp.events import EventDispatcher
-from darkwing_duck.exceptions import ChallengeEncountered, ConnectionClosedError, HostNotAllowed
+from darkwing_duck.exceptions import (
+    ChallengeEncountered,
+    ConnectionClosedError,
+    HostNotAllowed,
+    PrivateNetworkBlocked,
+)
 from darkwing_duck.network import NetworkMonitor, Request, Response
 from darkwing_duck.policy import Policy
 
@@ -212,6 +217,80 @@ async def test_network_monitor_tracks_redirects_responses_and_failures() -> None
             status=200,
         )
     assert exc_info.value.marker == "verify you are human"
+
+    await monitor.close()
+    await conn.close()
+
+
+async def test_restricted_mode_enforces_subresources_redirects_ws_and_narrowing() -> None:
+    policy = Policy(
+        profile="restricted",
+        allowed_hosts=["*.example.org"],
+        respect_robots=False,
+        requests_per_second=100.0,
+    )
+    conn, _, transport, monitor, _ = _setup_session(policy)
+    monitor.set_narrowed_hosts(policy.narrow_hosts(["api.example.org"]))
+    await monitor.enable()
+
+    enable_cmd = next(c for c in transport.sent if c["method"] == "Fetch.enable")
+    assert enable_cmd["params"]["patterns"] == [{"urlPattern": "*", "requestStage": "Request"}]
+
+    # Allowed XHR + allowed wss:// handshake
+    transport.push_event(
+        "Fetch.requestPaused",
+        {
+            "requestId": "r-ok-xhr",
+            "request": {"url": "https://api.example.org/data"},
+            "resourceType": "XHR",
+        },
+    )
+    transport.push_event(
+        "Fetch.requestPaused",
+        {
+            "requestId": "r-ok-ws",
+            "request": {"url": "wss://api.example.org/stream"},
+            "resourceType": "WebSocket",
+        },
+    )
+    # Blocked subresource to non-narrowed sibling + private IP redirect Document
+    transport.push_event(
+        "Fetch.requestPaused",
+        {
+            "requestId": "r-bad-script",
+            "request": {"url": "https://other.example.org/tracker.js"},
+            "resourceType": "Script",
+        },
+    )
+    transport.push_event(
+        "Fetch.requestPaused",
+        {
+            "requestId": "r-bad-redirect",
+            "request": {"url": "http://169.254.169.254/latest/meta-data/"},
+            "resourceType": "Document",
+        },
+    )
+    transport.push_event(
+        "Network.webSocketCreated",
+        {"requestId": "ws-1", "url": "wss://evil.test/socket"},
+    )
+    await asyncio.sleep(0.05)
+
+    fetch_cmds = [
+        c
+        for c in transport.sent
+        if c["method"].startswith("Fetch.") and c["method"] != "Fetch.enable"
+    ]
+    by_id = {c["params"]["requestId"]: c["method"] for c in fetch_cmds}
+    assert by_id == {
+        "r-ok-xhr": "Fetch.continueRequest",
+        "r-ok-ws": "Fetch.continueRequest",
+        "r-bad-script": "Fetch.failRequest",
+        "r-bad-redirect": "Fetch.failRequest",
+    }
+    blocked_types = {type(monitor.pop_blocked_error()), type(monitor.pop_blocked_error())}
+    assert blocked_types == {PrivateNetworkBlocked, HostNotAllowed}
+    assert "https://other.example.org" in monitor.blocked_subresources
 
     await monitor.close()
     await conn.close()
