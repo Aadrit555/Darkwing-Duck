@@ -4,6 +4,9 @@ from __future__ import annotations
 
 from darkwing_duck.exceptions import (
     AccessDenied,
+    ActionNotAllowed,
+    ApprovalRequiredError,
+    AuditWriteError,
     BrowserLaunchError,
     CDPError,
     ChallengeEncountered,
@@ -13,11 +16,15 @@ from darkwing_duck.exceptions import (
     ElementNotFoundError,
     HostNotAllowed,
     NavigationError,
+    PolicyConfigurationError,
     PolicyViolation,
+    PrivateNetworkBlocked,
     RateLimited,
+    ResourceLimitError,
     RobotsDenied,
     RobotsUnavailable,
     SelectorError,
+    SensitiveDataBlockedError,
     ServerFailure,
     UnsupportedScheme,
 )
@@ -27,18 +34,28 @@ def test_exception_inheritance() -> None:
     for exc_cls in (
         UnsupportedScheme,
         HostNotAllowed,
+        PrivateNetworkBlocked,
         RobotsDenied,
         RobotsUnavailable,
+        ActionNotAllowed,
+        ApprovalRequiredError,
+        SensitiveDataBlockedError,
+        PolicyConfigurationError,
     ):
         err = exc_cls("blocked", origin="https://example.com")
         assert isinstance(err, PolicyViolation)
         assert isinstance(err, DarkwingDuckError)
         assert err.origin == "https://example.com"
+        assert err.error_code
+
+    custom = PolicyViolation("custom denial", origin="https://example.com", reason_code="CUSTOM_DENY")
+    assert custom.error_code == "CUSTOM_DENY"
 
     for exc_cls in (AccessDenied, RateLimited, ChallengeEncountered, ServerFailure):
         err = exc_cls("failed")
         assert isinstance(err, DarkwingDuckError)
         assert not isinstance(err, PolicyViolation)
+        assert err.error_code
 
 
 def test_response_exception_metadata() -> None:
@@ -72,5 +89,14 @@ def test_response_exception_metadata() -> None:
     assert isinstance(timeout_err, DarkwingDuckError)
     assert isinstance(timeout_err, TimeoutError)
 
-    for cls in (BrowserLaunchError, ConnectionClosedError, SelectorError, ElementNotFoundError):
-        assert isinstance(cls("boom"), DarkwingDuckError)
+    for cls in (
+        BrowserLaunchError,
+        ConnectionClosedError,
+        SelectorError,
+        ElementNotFoundError,
+        ResourceLimitError,
+        AuditWriteError,
+    ):
+        err = cls("boom")
+        assert isinstance(err, DarkwingDuckError)
+        assert err.error_code
