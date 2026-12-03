@@ -10,14 +10,18 @@ import json
 import os
 import platform
 import sys
+import zipfile
 from collections.abc import Sequence
 from pathlib import Path
-from typing import cast
+from typing import Any, cast
+
+import certifi
 
 from . import __version__
 from .audit import summarize_audit_file
-from .browser.launcher import find_chromium_executable
-from .exceptions import BrowserLaunchError
+from .browser.launcher import discover_ws_endpoint, find_chromium_executable
+from .cdp.connection import CDPConnection
+from .exceptions import BrowserLaunchError, DarkwingDuckError, PolicyConfigurationError
 from .mcp_server import DarkwingMCPServer, run_stdio_server
 from .mcp_setup import CLIENT_NAMES, configure_mcp_clients
 from .policy import Policy
@@ -28,6 +32,7 @@ from .security.permissions import (
     PermissionLevel,
     PolicyProfile,
 )
+from .security.redaction import Redactor, sanitize_url_summary
 
 
 def _build_parser() -> argparse.ArgumentParser:
@@ -60,6 +65,45 @@ def _build_parser() -> argparse.ArgumentParser:
         type=Path,
         default=None,
         help="Optional explicit Chromium/Chrome executable path to verify.",
+    )
+    doctor_parser.add_argument(
+        "--profile",
+        choices=list(ALL_POLICY_PROFILES),
+        default=None,
+        help="Optional policy profile to validate readiness.",
+    )
+    doctor_parser.add_argument(
+        "--allowed-host",
+        action="append",
+        default=None,
+        help="Optional host allowlist entry to validate with --profile.",
+    )
+    doctor_parser.add_argument(
+        "--audit-path",
+        type=Path,
+        default=None,
+        help="Optional audit JSONL file path to verify writability.",
+    )
+    doctor_parser.add_argument(
+        "--cdp-url",
+        default=None,
+        help="Optional HTTP or WebSocket CDP endpoint URL to probe (credentials/queries redacted).",
+    )
+    bundle_parser = subparsers.add_parser(
+        "bundle",
+        help="Create an opt-in redacted diagnostic zip bundle from an audit JSONL file.",
+    )
+    bundle_parser.add_argument(
+        "audit_file",
+        type=Path,
+        help="Path to the JSON Lines (.jsonl) audit file.",
+    )
+    bundle_parser.add_argument(
+        "-o",
+        "--output",
+        type=Path,
+        default=Path("darkwing-diagnostic-bundle.zip"),
+        help="Output diagnostic zip path (default: darkwing-diagnostic-bundle.zip).",
     )
     mcp_parser = subparsers.add_parser(
         "mcp",
@@ -242,25 +286,10 @@ def main(argv: Sequence[str] | None = None) -> int:
         return 0
 
     if args.command == "doctor":
-        ws_version = importlib.metadata.version("websockets")
-        exe_error: str | None = None
-        exe_path: str | None = None
-        try:
-            exe_path = str(find_chromium_executable(args.executable_path))
-        except BrowserLaunchError as exc:
-            exe_error = str(exc)
+        return _run_doctor_command(args)
 
-        diagnostics = {
-            "darkwing_duck": __version__,
-            "python": platform.python_version(),
-            "platform": sys.platform,
-            "websockets": ws_version,
-            "chromium_executable": exe_path,
-            "status": "ok" if exe_path is not None else "missing_chromium",
-            "error": exe_error,
-        }
-        print(json.dumps(diagnostics, indent=2))
-        return 0 if exe_path is not None else 1
+    if args.command == "bundle":
+        return _run_bundle_command(args)
 
     if args.command == "mcp":
         raw_hosts: list[str] | None = args.allowed_host
@@ -358,6 +387,209 @@ def main(argv: Sequence[str] | None = None) -> int:
         return 0
 
     return 1  # pragma: no cover
+
+
+def _check_policy_readiness(
+    profile: PolicyProfile,
+    allowed_hosts: Sequence[str] | None,
+) -> tuple[bool, str | None]:
+    try:
+        Policy(profile=profile, allowed_hosts=allowed_hosts)
+    except PolicyConfigurationError as exc:
+        return False, str(exc)
+    return True, None
+
+
+def _check_audit_writability(audit_path: Path | None) -> dict[str, Any]:
+    if audit_path is None:
+        return {"configured": False, "writable": None, "error": None}
+    existed = audit_path.exists()
+    try:
+        audit_path.parent.mkdir(parents=True, exist_ok=True)
+        with audit_path.open("a", encoding="utf-8"):
+            pass
+        if not existed:
+            with contextlib.suppress(OSError):
+                audit_path.unlink()
+        return {"configured": True, "path": str(audit_path), "writable": True, "error": None}
+    except OSError as exc:
+        return {"configured": True, "path": str(audit_path), "writable": False, "error": str(exc)}
+
+
+def _inspect_mcp_configs() -> list[dict[str, Any]]:
+    inspected: list[dict[str, Any]] = []
+    for scope in ("project", "user"):
+        with contextlib.suppress(Exception):
+            for entry in configure_mcp_clients(scope=scope, apply=False):
+                if not entry.path.is_file():
+                    continue
+                valid = True
+                err: str | None = None
+                try:
+                    raw = entry.path.read_text(encoding="utf-8-sig").strip()
+                    if entry.format == "json" and raw:
+                        parsed = json.loads(raw)
+                        if not isinstance(parsed, dict):
+                            valid = False
+                            err = "Expected top-level JSON object"
+                except (OSError, ValueError) as exc:
+                    valid = False
+                    err = str(exc)
+                inspected.append(
+                    {
+                        "client": entry.client,
+                        "scope": scope,
+                        "path": str(entry.path),
+                        "valid": valid,
+                        "error": err,
+                    }
+                )
+    return inspected
+
+
+async def _probe_cdp_endpoint(cdp_url: str) -> dict[str, Any]:
+    redactor = Redactor()
+    summary_url = sanitize_url_summary(cdp_url)
+    try:
+        ws_url = discover_ws_endpoint(cdp_url)
+        conn = await CDPConnection.connect(ws_url, open_timeout=3.0, default_timeout=3.0)
+        try:
+            ver = await conn.send("Browser.getVersion")
+        finally:
+            await conn.close()
+        product_text, _ = redactor.redact_text(str(ver.get("product", "")))
+        return {
+            "url": summary_url,
+            "reachable": True,
+            "product": product_text,
+            "error": None,
+        }
+    except (DarkwingDuckError, OSError, ValueError) as exc:
+        err_text, _ = redactor.redact_text(str(exc))
+        return {
+            "url": summary_url,
+            "reachable": False,
+            "product": None,
+            "error": err_text,
+        }
+
+
+def _collect_diagnostics(args: argparse.Namespace) -> tuple[dict[str, Any], int]:
+    ws_version = importlib.metadata.version("websockets")
+    certifi_path = certifi.where()
+    exe_error: str | None = None
+    exe_path: str | None = None
+    try:
+        exe_path = str(find_chromium_executable(args.executable_path))
+    except BrowserLaunchError as exc:
+        exe_error = str(exc)
+
+    raw_hosts: Sequence[str] | None = getattr(args, "allowed_host", None)
+    raw_profile = getattr(args, "profile", None)
+    profile: PolicyProfile = cast(PolicyProfile, raw_profile) if raw_profile else "restricted"
+    policy_ready, policy_error = _check_policy_readiness(profile, raw_hosts)
+    audit_status = _check_audit_writability(getattr(args, "audit_path", None))
+    mcp_configs = _inspect_mcp_configs()
+
+    cdp_url = getattr(args, "cdp_url", None)
+    cdp_probe = asyncio.run(_probe_cdp_endpoint(cdp_url)) if cdp_url else None
+
+    ok = exe_path is not None
+    if audit_status["configured"] and not audit_status["writable"]:
+        ok = False
+    if raw_profile is not None and not policy_ready:
+        ok = False
+    if cdp_probe is not None and not cdp_probe["reachable"]:
+        ok = False
+
+    diagnostics: dict[str, Any] = {
+        "darkwing_duck": __version__,
+        "python": platform.python_version(),
+        "platform": sys.platform,
+        "websockets": ws_version,
+        "certifi_ca_bundle": certifi_path,
+        "certifi_exists": Path(certifi_path).is_file(),
+        "chromium_executable": exe_path,
+        "status": "ok" if exe_path is not None else "missing_chromium",
+        "error": exe_error,
+        "policy": {
+            "profile": profile,
+            "ready": policy_ready,
+            "error": policy_error,
+        },
+        "audit": audit_status,
+        "mcp_configs": mcp_configs,
+        "cdp_probe": cdp_probe,
+    }
+    return diagnostics, (0 if ok else 1)
+
+
+def _run_doctor_command(args: argparse.Namespace) -> int:
+    diagnostics, exit_code = _collect_diagnostics(args)
+    print(json.dumps(diagnostics, indent=2))
+    return exit_code
+
+
+def _run_bundle_command(args: argparse.Namespace) -> int:
+    audit_file: Path = args.audit_file
+    if not audit_file.is_file():
+        print(f"Error: audit file not found: {audit_file}", file=sys.stderr)
+        return 1
+
+    output_path: Path = args.output
+    redactor = Redactor()
+    diag_ns = argparse.Namespace(
+        executable_path=None,
+        profile=None,
+        allowed_host=None,
+        audit_path=None,
+        cdp_url=None,
+    )
+    diagnostics, _ = _collect_diagnostics(diag_ns)
+
+    try:
+        summary, _ = redactor.redact_data(summarize_audit_file(audit_file))
+        redacted_lines: list[str] = []
+        for raw_line in audit_file.read_text(encoding="utf-8", errors="replace").splitlines():
+            stripped = raw_line.strip()
+            if not stripped:
+                continue
+            try:
+                parsed = json.loads(stripped)
+            except json.JSONDecodeError:
+                scrubbed_line, _ = redactor.redact_text(stripped)
+                redacted_lines.append(json.dumps({"raw_line": scrubbed_line}))
+                continue
+            if isinstance(parsed, dict):
+                scrubbed_obj, _ = redactor.redact_data(parsed)
+                redacted_lines.append(json.dumps(scrubbed_obj))
+            else:
+                scrubbed_val, _ = redactor.redact_data(parsed)
+                redacted_lines.append(json.dumps({"value": scrubbed_val}))
+
+        output_path.parent.mkdir(parents=True, exist_ok=True)
+        with zipfile.ZipFile(output_path, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+            zf.writestr("diagnostics.json", json.dumps(diagnostics, indent=2) + "\n")
+            zf.writestr("summary.json", json.dumps(summary, indent=2) + "\n")
+            zf.writestr(
+                "audit_redacted.jsonl",
+                "\n".join(redacted_lines) + ("\n" if redacted_lines else ""),
+            )
+    except OSError as exc:
+        print(f"Error writing diagnostic bundle {output_path}: {exc}", file=sys.stderr)
+        return 1
+
+    print(
+        json.dumps(
+            {
+                "bundle": str(output_path),
+                "events_included": len(redacted_lines),
+                "redacted": True,
+            },
+            indent=2,
+        )
+    )
+    return 0
 
 
 if __name__ == "__main__":

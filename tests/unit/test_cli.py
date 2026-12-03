@@ -178,3 +178,103 @@ def test_cli_mcp_stdio_roundtrip(tmp_path: Path) -> None:
     doctor_data = json.loads(lines[2]["result"]["content"][0]["text"])
     assert doctor_data["status"] == "ok"
     assert doctor_data["chromium_executable"] == str(fake_exe)
+
+
+def test_cli_doctor_policy_audit_cdp_probe_and_redacted_bundle(
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    import asyncio
+    import threading
+    import zipfile
+
+    from websockets.asyncio.server import ServerConnection, serve
+
+    fake_exe = tmp_path / "chrome-bin"
+    fake_exe.write_text("bin", encoding="utf-8")
+    audit_path = tmp_path / "audit.jsonl"
+
+    ready_container: dict[str, int] = {}
+    stop_box: dict[str, tuple[asyncio.AbstractEventLoop, asyncio.Event]] = {}
+    started = threading.Event()
+
+    def _run_ws() -> None:
+        async def _handler(ws: ServerConnection) -> None:
+            async for raw in ws:
+                req = json.loads(raw)
+                await ws.send(
+                    json.dumps({"id": req["id"], "result": {"product": "Chrome/158.0"}})
+                )
+
+        async def _main() -> None:
+            stop_ev = asyncio.Event()
+            stop_box["ev"] = (asyncio.get_running_loop(), stop_ev)
+            async with serve(_handler, "127.0.0.1", 0) as srv:
+                ready_container["port"] = srv.sockets[0].getsockname()[1]
+                started.set()
+                await stop_ev.wait()
+
+        asyncio.run(_main())
+
+    t = threading.Thread(target=_run_ws, daemon=True)
+    t.start()
+    assert started.wait(timeout=3.0)
+
+    try:
+        rc = main(
+            [
+                "doctor",
+                "--executable-path",
+                str(fake_exe),
+                "--profile",
+                "restricted",
+                "--allowed-host",
+                "example.com",
+                "--audit-path",
+                str(audit_path),
+                "--cdp-url",
+                f"ws://127.0.0.1:{ready_container['port']}/devtools/browser/1?token=supersecret",
+            ]
+        )
+        assert rc == 0
+        out = capsys.readouterr().out
+        assert "supersecret" not in out
+        doc = json.loads(out)
+        assert doc["policy"]["ready"] is True
+        assert doc["audit"]["writable"] is True
+        assert doc["cdp_probe"]["reachable"] is True
+        assert doc["cdp_probe"]["product"] == "Chrome/158.0"
+
+        bad_rc = main(["doctor", "--executable-path", str(fake_exe), "--profile", "restricted"])
+        assert bad_rc == 1
+        bad_doc = json.loads(capsys.readouterr().out)
+        assert bad_doc["policy"]["ready"] is False
+    finally:
+        loop, stop_ev = stop_box["ev"]
+        loop.call_soon_threadsafe(stop_ev.set)
+        t.join(timeout=2.0)
+
+    # Create audit file with a sensitive detail and generate redacted bundle
+    audit_path.write_text(
+        json.dumps(
+            {
+                "event": "navigation_allowed",
+                "origin": "https://example.com",
+                "detail": "Bearer sk_live_secret_token_99999",
+            }
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+    bundle_zip = tmp_path / "diag.zip"
+    b_rc = main(["bundle", str(audit_path), "-o", str(bundle_zip)])
+    assert b_rc == 0
+    b_out = json.loads(capsys.readouterr().out)
+    assert b_out["redacted"] is True
+    assert b_out["events_included"] == 1
+
+    with zipfile.ZipFile(bundle_zip) as zf:
+        names = set(zf.namelist())
+        assert {"diagnostics.json", "summary.json", "audit_redacted.jsonl"} == names
+        redacted_audit = zf.read("audit_redacted.jsonl").decode("utf-8")
+        assert "sk_live_secret_token_99999" not in redacted_audit
