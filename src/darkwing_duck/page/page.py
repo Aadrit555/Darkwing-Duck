@@ -53,6 +53,7 @@ class AsyncPage:
             dispatcher=self._events,
             target_id=target_id,
             narrowed_hosts=narrowed_hosts,
+            is_subframe_fn=self._is_subframe,
         )
         self._mouse = AsyncMouse(session, slow_mo_ms=self._config.slow_mo_ms)
         self._keyboard = AsyncKeyboard(session, slow_mo_ms=self._config.slow_mo_ms)
@@ -69,6 +70,10 @@ class AsyncPage:
 
         # Forward raw CDP session events onto the page EventDispatcher
         self._session.on("*", self._forward_cdp_event)
+
+    def _is_subframe(self, frame_id: str | None) -> bool:
+        main_id = self._lifecycle.main_frame_id
+        return frame_id is not None and main_id is not None and frame_id != main_id
 
     def _forward_cdp_event(self, payload: tuple[str, Any]) -> None:
         event_name, data = payload

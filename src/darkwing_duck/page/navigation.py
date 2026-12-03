@@ -71,6 +71,8 @@ class NavigationController:
 
     def _on_loading_failed(self, params: dict[str, Any]) -> None:
         if str(params.get("type", "")) == "Document":
+            if self._monitor.is_subframe_request(params.get("requestId")):
+                return
             error_text = str(params.get("errorText", "Loading failed"))
             self._lifecycle.notify_navigation_failed(error_text)
 

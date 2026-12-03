@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import contextlib
 from collections import deque
+from collections.abc import Callable
 from typing import Any
 
 from ..audit import origin_from_url
@@ -40,6 +41,7 @@ class NetworkMonitor:
         target_id: str | None = None,
         source: str = "python",
         narrowed_hosts: tuple[HostRule, ...] | None = None,
+        is_subframe_fn: Callable[[str | None], bool] | None = None,
     ) -> None:
         self._session = session
         self._policy = policy
@@ -48,6 +50,7 @@ class NetworkMonitor:
         self._target_id = target_id
         self._source = source
         self._narrowed_hosts = narrowed_hosts
+        self._is_subframe_fn = is_subframe_fn
         self._enabled = False
 
         self._requests: dict[str, Request] = {}
@@ -147,17 +150,26 @@ class NetworkMonitor:
         resource_type = str(params.get("resourceType", ""))
 
         if resource_type == "Document":
+            raw_frame_id = params.get("frameId")
+            frame_id = raw_frame_id if isinstance(raw_frame_id, str) else None
+            is_subframe = bool(self._is_subframe_fn and self._is_subframe_fn(frame_id))
             try:
                 await asyncio.to_thread(
                     self._policy.before_navigation,
                     url,
                     narrowed_hosts=self._narrowed_hosts,
+                    pace=not is_subframe,
+                    check_robots=not is_subframe,
                     session_id=self._session.session_id,
                     target_id=self._target_id,
                     source=self._source,
                 )
             except PolicyViolation as exc:
-                self._blocked_errors.append(exc)
+                if is_subframe:
+                    origin = origin_from_url(url)
+                    self._blocked_subresources.append(origin or url.split(":", 1)[0])
+                else:
+                    self._blocked_errors.append(exc)
                 await self._safe_fail_fetch(fetch_id)
                 return
             await self._safe_continue_fetch(fetch_id)
@@ -334,13 +346,25 @@ class NetworkMonitor:
             verdict=verdict,
         )
 
-        if resource_type == "Document":
+        is_subframe = bool(
+            isinstance(frame_id, str)
+            and self._is_subframe_fn is not None
+            and self._is_subframe_fn(frame_id)
+        )
+        if resource_type == "Document" and not is_subframe:
             self.last_navigation_verdict = verdict
             self.last_navigation_response = response
             if response.loader_id is not None:
                 self._store_loader_response(response.loader_id, response)
 
         self._events.emit("response", response)
+
+    def is_subframe_request(self, request_id: Any) -> bool:
+        """Return True if request_id belongs to a known non-main child frame."""
+        if not isinstance(request_id, str) or self._is_subframe_fn is None:
+            return False
+        req = self._requests.get(request_id)
+        return req is not None and self._is_subframe_fn(req.frame_id)
 
     def _on_loading_failed(self, params: dict[str, Any]) -> None:
         req_id = str(params["requestId"])
@@ -349,7 +373,12 @@ class NetworkMonitor:
         req = self._requests.get(req_id)
         if req is not None:
             req.failure_text = error_text
-        if resource_type == "Document":
+        is_subframe = bool(
+            req is not None
+            and self._is_subframe_fn is not None
+            and self._is_subframe_fn(req.frame_id)
+        )
+        if resource_type == "Document" and not is_subframe:
             self.last_navigation_failure = error_text
             self._events.emit("navigation_failed", (req, error_text))
         self._events.emit("requestfailed", (req, error_text))

@@ -294,3 +294,63 @@ async def test_restricted_mode_enforces_subresources_redirects_ws_and_narrowing(
 
     await monitor.close()
     await conn.close()
+
+
+async def test_subframe_document_failure_does_not_overwrite_main_navigation() -> None:
+    policy = Policy(
+        profile="restricted",
+        allowed_hosts=["allowed.test"],
+        respect_robots=False,
+        requests_per_second=100.0,
+    )
+    conn, session, transport, monitor, _ = _setup_session(policy)
+    monitor._is_subframe_fn = lambda frame_id: frame_id is not None and frame_id != "main-frame"
+    await monitor.enable()
+
+    transport.push_event(
+        "Network.requestWillBeSent",
+        {
+            "requestId": "req-main",
+            "frameId": "main-frame",
+            "type": "Document",
+            "request": {"url": "https://allowed.test/page", "method": "GET"},
+        },
+    )
+    transport.push_event(
+        "Network.requestWillBeSent",
+        {
+            "requestId": "req-sub",
+            "frameId": "child-frame",
+            "type": "Document",
+            "request": {"url": "https://blocked.test/frame", "method": "GET"},
+        },
+    )
+    transport.push_event(
+        "Network.loadingFailed",
+        {
+            "requestId": "req-sub",
+            "type": "Document",
+            "errorText": "net::ERR_FAILED",
+        },
+    )
+    await asyncio.sleep(0.02)
+
+    assert monitor.is_subframe_request("req-sub") is True
+    assert monitor.is_subframe_request("req-main") is False
+    assert monitor.last_navigation_failure is None
+
+    transport.push_event(
+        "Network.loadingFailed",
+        {
+            "requestId": "req-main",
+            "type": "Document",
+            "errorText": "net::ERR_ABORTED",
+        },
+    )
+    await asyncio.sleep(0.02)
+    assert monitor.last_navigation_failure == "net::ERR_ABORTED"
+
+    await session.close()
+    await monitor.close()
+    await conn.close()
+
