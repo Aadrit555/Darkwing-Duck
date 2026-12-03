@@ -104,6 +104,7 @@ class AsyncPage:
             default_timeout=self._config.command_timeout_seconds,
             action_runner=self._run_locator_action,
             goto_fn=self._goto_frame,
+            policy=self._policy,
         )
 
     async def _run_locator_action(self, action: Callable[[], Awaitable[Any]]) -> Any:

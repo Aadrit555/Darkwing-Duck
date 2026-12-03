@@ -11,12 +11,15 @@ import pytest
 from darkwing_duck.cdp.connection import CDPConnection, CDPSession
 from darkwing_duck.dom import AsyncLocator, validate_css_selector
 from darkwing_duck.exceptions import (
+    ActionNotAllowed,
     ConnectionClosedError,
     DarkwingTimeoutError,
     ElementNotFoundError,
     SelectorError,
+    SensitiveDataBlockedError,
 )
 from darkwing_duck.input import AsyncKeyboard, AsyncMouse
+from darkwing_duck.policy import Policy
 
 
 class _FakeQueryContext:
@@ -50,6 +53,24 @@ class _FakeDOMTransport:
                     "checked": False,
                     "box": [10, 20, 110, 20, 110, 50, 10, 50],
                     "value": "",
+                }
+            ],
+            "#pw": [
+                {
+                    "objectId": "obj-pw",
+                    "text": "",
+                    "innerText": "",
+                    "innerHTML": "",
+                    "attrs": {
+                        "type": "password",
+                        "name": "password",
+                        "autocomplete": "current-password",
+                    },
+                    "visible": True,
+                    "enabled": True,
+                    "checked": False,
+                    "box": [10, 60, 110, 60, 110, 90, 10, 90],
+                    "value": "secret-123",
                 }
             ],
             "li.item": [
@@ -137,6 +158,16 @@ class _FakeDOMTransport:
                 val = el["attrs"].get(args[0])
             elif "typeof this.value" in fn:
                 val = el["value"]
+            elif "getAttr" in fn:
+                attrs = el["attrs"]
+                val = {
+                    "tag": "input",
+                    "type": attrs.get("type", ""),
+                    "name": attrs.get("name", ""),
+                    "id": "",
+                    "autocomplete": attrs.get("autocomplete", ""),
+                    "aria-label": attrs.get("aria-label", ""),
+                }
             elif "isConnected" in fn and "getComputedStyle" in fn:
                 val = el["visible"]
             elif "disabled" in fn:
@@ -232,5 +263,61 @@ async def test_locator_errors_waiting_and_validation() -> None:
 
     await make("#user").wait_for(state="visible", timeout=0.1)
     await make("#missing").wait_for(state="detached", timeout=0.1)
+
+    await conn.close()
+
+
+async def test_locator_blocks_sensitive_readbacks_and_enforces_fill_policy() -> None:
+    transport = _FakeDOMTransport()
+    conn = CDPConnection(transport)
+    conn.start()
+    session = conn.create_session("S-DOM")
+    ctx = _FakeQueryContext(session)
+    mouse = AsyncMouse(session)
+    kb = AsyncKeyboard(session)
+
+    restricted = Policy(profile="restricted", allowed_hosts=["example.com"], respect_robots=False)
+    pw_loc = AsyncLocator(
+        ctx,
+        "#pw",
+        mouse=mouse,
+        keyboard=kb,
+        default_timeout=0.15,
+        policy=restricted,
+        origin_fn=lambda: "https://example.com",
+    )
+    with pytest.raises(SensitiveDataBlockedError):
+        await pw_loc.input_value()
+
+    user_loc = AsyncLocator(
+        ctx,
+        "#user",
+        mouse=mouse,
+        keyboard=kb,
+        default_timeout=0.15,
+        policy=restricted,
+        origin_fn=lambda: "https://example.com",
+    )
+    with pytest.raises(ActionNotAllowed):
+        await user_loc.fill("alice")
+
+    dev = Policy(
+        profile="standard",
+        respect_robots=False,
+        action_permissions={"fill_sensitive": "allow"},
+    )
+    pw_allowed = AsyncLocator(
+        ctx,
+        "#pw",
+        mouse=mouse,
+        keyboard=kb,
+        default_timeout=0.15,
+        policy=dev,
+        origin_fn=lambda: "https://example.com",
+    )
+    await pw_allowed.fill("MyUltraSecret99!")
+    redacted, changed = dev.redactor.redact_text("Leak check: MyUltraSecret99!")
+    assert changed is True
+    assert "MyUltraSecret99!" not in redacted
 
     await conn.close()

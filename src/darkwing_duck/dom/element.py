@@ -4,13 +4,36 @@ from __future__ import annotations
 
 import contextlib
 from collections.abc import Sequence
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from ..cdp.connection import CDPSession
-from ..exceptions import CDPError, ConnectionClosedError, ElementNotFoundError
+from ..exceptions import (
+    CDPError,
+    ConnectionClosedError,
+    ElementNotFoundError,
+    SensitiveDataBlockedError,
+)
 from ..input.keyboard import AsyncKeyboard
 from ..input.mouse import AsyncMouse
+from ..security.redaction import is_sensitive_field
 from .selectors import check_runtime_exception
+
+if TYPE_CHECKING:
+    from ..policy import Policy
+
+_FIELD_META_FUNCTION = """
+function() {
+    const getAttr = (n) => (this.getAttribute ? (this.getAttribute(n) || "") : "");
+    return {
+        tag: String(this.tagName || "").toLowerCase(),
+        type: String(this.type || getAttr("type") || ""),
+        name: String(this.name || getAttr("name") || ""),
+        id: String(this.id || getAttr("id") || ""),
+        autocomplete: String(this.autocomplete || getAttr("autocomplete") || ""),
+        "aria-label": String(getAttr("aria-label") || "")
+    };
+}
+"""
 
 _FILL_FUNCTION = """
 function(value) {
@@ -121,7 +144,33 @@ class AsyncElementHandle:
         val = await self._call("function(n) { return this.getAttribute(n); }", name)
         return str(val) if val is not None else None
 
-    async def input_value(self) -> str:
+    async def field_metadata(self) -> dict[str, str]:
+        """Return safe structural metadata (no element value) for sensitivity checks."""
+        raw = await self._call(_FIELD_META_FUNCTION)
+        if not isinstance(raw, dict):
+            return {}
+        return {str(k): str(v or "") for k, v in raw.items()}
+
+    async def input_value(
+        self,
+        *,
+        allow_sensitive: bool = False,
+        custom_patterns: Sequence[str] = (),
+    ) -> str:
+        if not allow_sensitive:
+            meta = await self.field_metadata()
+            if is_sensitive_field(
+                input_type=meta.get("type", ""),
+                name=meta.get("name", ""),
+                field_id=meta.get("id", ""),
+                autocomplete=meta.get("autocomplete", ""),
+                aria_label=meta.get("aria-label", ""),
+                custom_patterns=custom_patterns,
+            ):
+                raise SensitiveDataBlockedError(
+                    "Refusing to read value from sensitive input field",
+                    reason_code="SENSITIVE_DATA_BLOCKED",
+                )
         val = await self._call(
             'function() { return typeof this.value === "string" ? this.value : ""; }'
         )
@@ -226,8 +275,25 @@ class AsyncElementHandle:
         await self.focus()
         await self._call(_FILL_FUNCTION, "")
 
-    async def fill(self, value: str) -> None:
-        """DOM-backed input/textarea filling firing input/change events."""
+    async def fill(
+        self,
+        value: str,
+        *,
+        policy: Policy | None = None,
+        selector: str = "",
+        origin: str = "",
+    ) -> None:
+        """DOM-backed input/textarea filling firing input/change events (never echoes)."""
+        if policy is not None:
+            meta = await self.field_metadata()
+            action = policy.enforce_action(
+                "fill_ordinary",
+                origin=origin,
+                selector=selector,
+                field_metadata=meta,
+            )
+            if action == "fill_sensitive":
+                policy.redactor.register_secret(str(value))
         await self.scroll_into_view()
         await self.focus()
         await self._call(_FILL_FUNCTION, str(value))
@@ -262,8 +328,26 @@ class AsyncElementHandle:
         cx, cy = await self._center_point()
         await self._mouse.move(cx, cy)
 
-    async def type_text(self, text: str, *, delay_ms: float = 0.0) -> None:
+    async def type_text(
+        self,
+        text: str,
+        *,
+        delay_ms: float = 0.0,
+        policy: Policy | None = None,
+        selector: str = "",
+        origin: str = "",
+    ) -> None:
         """Focus the element and dispatch physical CDP key events for text."""
+        if policy is not None:
+            meta = await self.field_metadata()
+            action = policy.enforce_action(
+                "fill_ordinary",
+                origin=origin,
+                selector=selector,
+                field_metadata=meta,
+            )
+            if action == "fill_sensitive":
+                policy.redactor.register_secret(text)
         await self.scroll_into_view()
         await self.focus()
         await self._keyboard.type_text(text, delay_ms=delay_ms)

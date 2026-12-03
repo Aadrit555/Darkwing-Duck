@@ -5,11 +5,17 @@ from __future__ import annotations
 import asyncio
 import time
 from collections.abc import Awaitable, Callable, Sequence
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
-from ..exceptions import DarkwingTimeoutError, ElementNotFoundError, SelectorError
+from ..exceptions import (
+    DarkwingTimeoutError,
+    ElementNotFoundError,
+    SelectorError,
+    SensitiveDataBlockedError,
+)
 from ..input.keyboard import AsyncKeyboard
 from ..input.mouse import AsyncMouse
+from ..security.redaction import is_sensitive_field
 from .element import AsyncElementHandle
 from .selectors import (
     DOMQueryContext,
@@ -17,6 +23,9 @@ from .selectors import (
     query_selector_object_ids,
     validate_css_selector,
 )
+
+if TYPE_CHECKING:
+    from ..policy import Policy
 
 ActionRunner = Callable[[Callable[[], Awaitable[Any]]], Awaitable[Any]]
 
@@ -35,6 +44,8 @@ class AsyncLocator:
         index: int | None = None,
         use_last: bool = False,
         action_runner: ActionRunner | None = None,
+        policy: Policy | None = None,
+        origin_fn: Callable[[], str] | None = None,
     ) -> None:
         self._ctx = query_context
         self._selector = validate_css_selector(selector)
@@ -44,6 +55,11 @@ class AsyncLocator:
         self._index = index
         self._use_last = use_last
         self._action_runner = action_runner
+        self._policy = policy
+        self._origin_fn = origin_fn
+
+    def _current_origin(self) -> str:
+        return self._origin_fn() if self._origin_fn is not None else ""
 
     @property
     def selector(self) -> str:
@@ -64,6 +80,8 @@ class AsyncLocator:
             index=None,
             use_last=True,
             action_runner=self._action_runner,
+            policy=self._policy,
+            origin_fn=self._origin_fn,
         )
 
     def nth(self, index: int) -> AsyncLocator:
@@ -78,6 +96,8 @@ class AsyncLocator:
             index=index,
             use_last=False,
             action_runner=self._action_runner,
+            policy=self._policy,
+            origin_fn=self._origin_fn,
         )
 
     async def count(self) -> int:
@@ -218,8 +238,25 @@ class AsyncLocator:
     async def get_attribute(self, name: str, *, timeout: float | None = None) -> str | None:
         return await self._with_handle(lambda h: h.get_attribute(name), timeout=timeout)  # type: ignore[no-any-return]
 
-    async def input_value(self, *, timeout: float | None = None) -> str:
-        return await self._with_handle(lambda h: h.input_value(), timeout=timeout)  # type: ignore[no-any-return]
+    async def input_value(
+        self,
+        *,
+        allow_sensitive: bool = False,
+        timeout: float | None = None,
+    ) -> str:
+        custom = self._policy.sensitive_selectors if self._policy is not None else ()
+        if not allow_sensitive and is_sensitive_field(
+            selector=self._selector, custom_patterns=custom
+        ):
+            raise SensitiveDataBlockedError(
+                "Refusing to read value from sensitive input field",
+                origin=self._current_origin(),
+                reason_code="SENSITIVE_DATA_BLOCKED",
+            )
+        return await self._with_handle(  # type: ignore[no-any-return]
+            lambda h: h.input_value(allow_sensitive=allow_sensitive, custom_patterns=custom),
+            timeout=timeout,
+        )
 
     async def is_visible(self) -> bool:
         handle = await self._resolve_once()
@@ -247,12 +284,23 @@ class AsyncLocator:
 
     async def fill(self, value: str, *, timeout: float | None = None) -> None:
         await self._with_handle(
-            lambda h: h.fill(value),
+            lambda h: h.fill(
+                value,
+                policy=self._policy,
+                selector=self._selector,
+                origin=self._current_origin(),
+            ),
             require_visible=True,
             timeout=timeout,
         )
 
     async def clear(self, *, timeout: float | None = None) -> None:
+        if self._policy is not None:
+            self._policy.enforce_action(
+                "interact",
+                origin=self._current_origin(),
+                selector=self._selector,
+            )
         await self._with_handle(
             lambda h: h.clear(),
             require_visible=True,
@@ -262,6 +310,12 @@ class AsyncLocator:
     async def select_option(
         self, value: str | Sequence[str], *, timeout: float | None = None
     ) -> list[str]:
+        if self._policy is not None:
+            self._policy.enforce_action(
+                "interact",
+                origin=self._current_origin(),
+                selector=self._selector,
+            )
         return await self._run_action(  # type: ignore[no-any-return]
             lambda: self._with_handle(
                 lambda h: h.select_option(value),
@@ -279,6 +333,12 @@ class AsyncLocator:
         delay_ms: float = 0.0,
         timeout: float | None = None,
     ) -> None:
+        if self._policy is not None:
+            self._policy.enforce_action(
+                "interact",
+                origin=self._current_origin(),
+                selector=self._selector,
+            )
         await self._run_action(
             lambda: self._with_handle(
                 lambda h: h.click(button=button, delay_ms=delay_ms),
@@ -294,6 +354,12 @@ class AsyncLocator:
         delay_ms: float = 0.0,
         timeout: float | None = None,
     ) -> None:
+        if self._policy is not None:
+            self._policy.enforce_action(
+                "interact",
+                origin=self._current_origin(),
+                selector=self._selector,
+            )
         await self._run_action(
             lambda: self._with_handle(
                 lambda h: h.dblclick(button=button, delay_ms=delay_ms),
@@ -317,7 +383,13 @@ class AsyncLocator:
         timeout: float | None = None,
     ) -> None:
         await self._with_handle(
-            lambda h: h.type_text(text, delay_ms=delay_ms),
+            lambda h: h.type_text(
+                text,
+                delay_ms=delay_ms,
+                policy=self._policy,
+                selector=self._selector,
+                origin=self._current_origin(),
+            ),
             require_visible=True,
             timeout=timeout,
         )
@@ -329,6 +401,12 @@ class AsyncLocator:
         delay_ms: float = 0.0,
         timeout: float | None = None,
     ) -> None:
+        if self._policy is not None:
+            self._policy.enforce_action(
+                "interact",
+                origin=self._current_origin(),
+                selector=self._selector,
+            )
         await self._run_action(
             lambda: self._with_handle(
                 lambda h: h.press(key, delay_ms=delay_ms),

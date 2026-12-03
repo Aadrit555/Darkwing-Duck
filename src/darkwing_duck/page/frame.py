@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import contextlib
 from collections.abc import Awaitable, Callable
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from ..cdp.connection import CDPSession
 from ..dom.element import AsyncElementHandle
@@ -18,6 +18,9 @@ from ..input.keyboard import AsyncKeyboard
 from ..input.mouse import AsyncMouse
 from ..network.response import Response
 from .lifecycle import PageLifecycle
+
+if TYPE_CHECKING:
+    from ..policy import Policy
 
 
 class AsyncFrame:
@@ -34,6 +37,7 @@ class AsyncFrame:
         default_timeout: float = 30.0,
         action_runner: ActionRunner | None = None,
         goto_fn: Callable[..., Awaitable[Response | None]] | None = None,
+        policy: Policy | None = None,
     ) -> None:
         self._frame_id = frame_id
         self._session = session
@@ -43,6 +47,7 @@ class AsyncFrame:
         self._default_timeout = default_timeout
         self._action_runner = action_runner
         self._goto_fn = goto_fn
+        self._policy = policy
 
     @property
     def frame_id(self) -> str:
@@ -102,6 +107,8 @@ class AsyncFrame:
             keyboard=self._keyboard,
             default_timeout=self._default_timeout,
             action_runner=self._action_runner,
+            policy=self._policy,
+            origin_fn=lambda: self.url,
         )
 
     async def query_selector(self, selector: str) -> AsyncElementHandle | None:
