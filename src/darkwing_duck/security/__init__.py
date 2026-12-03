@@ -12,6 +12,20 @@ from .network_rules import (
     parse_host_rule,
     parse_ip_literal,
 )
+from .permissions import (
+    ALL_ACTION_CATEGORIES,
+    ALL_PERMISSION_LEVELS,
+    ALL_POLICY_PROFILES,
+    ActionCategory,
+    ActionDecision,
+    ApprovalHandler,
+    ApprovalRequest,
+    PermissionLevel,
+    PolicyProfile,
+    build_permission_map,
+    default_permissions_for_profile,
+    evaluate_action_permission,
+)
 from .redaction import (
     REDACTED,
     Redactor,
@@ -21,12 +35,24 @@ from .redaction import (
 )
 
 __all__ = [
+    "ALL_ACTION_CATEGORIES",
+    "ALL_PERMISSION_LEVELS",
+    "ALL_POLICY_PROFILES",
+    "ActionCategory",
+    "ActionDecision",
+    "ApprovalHandler",
+    "ApprovalRequest",
     "DestinationCheck",
     "HostRule",
+    "PermissionLevel",
+    "PolicyProfile",
     "REDACTED",
     "Redactor",
     "bound_text",
+    "build_permission_map",
     "check_destination_network",
+    "default_permissions_for_profile",
+    "evaluate_action_permission",
     "is_blocked_ip",
     "is_loopback_host",
     "is_sensitive_field",
