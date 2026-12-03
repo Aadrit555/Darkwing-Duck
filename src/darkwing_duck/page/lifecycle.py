@@ -45,6 +45,7 @@ class PageLifecycle:
         self._session.on("Page.frameStartedLoading", self._on_frame_started_loading)
         self._session.on("Page.frameStoppedLoading", self._on_frame_stopped_loading)
         self._session.on("Page.frameNavigated", self._on_frame_navigated)
+        self._session.on("Page.navigatedWithinDocument", self._on_navigated_within_document)
         self._session.on("Page.frameAttached", self._on_frame_attached)
         self._session.on("Page.frameDetached", self._on_frame_detached)
         self._session.on("Runtime.executionContextCreated", self._on_exec_ctx_created)
@@ -176,10 +177,27 @@ class PageLifecycle:
         )
         self.frames[fid] = info
         self._events.emit("framenavigated", info)
+        if fid == self.main_frame_id:
+            self._events.emit("url", info.url)
 
         if params.get("type") == "BackForwardCacheRestore" and fid == self.main_frame_id:
             self._on_dom_content_loaded(params)
             self._on_load_event_fired(params)
+
+    def _on_navigated_within_document(self, params: dict[str, Any]) -> None:
+        fid = params.get("frameId")
+        raw_url = params.get("url")
+        if not isinstance(fid, str) or not isinstance(raw_url, str):
+            return
+        info = self.frames.get(fid)
+        if info is None:
+            info = FrameInfo(frame_id=fid, url=raw_url)
+            self.frames[fid] = info
+        else:
+            info.url = raw_url
+        self._events.emit("framenavigated", info)
+        if fid == self.main_frame_id:
+            self._events.emit("url", raw_url)
 
     def _on_frame_attached(self, params: dict[str, Any]) -> None:
         fid = params.get("frameId")
@@ -232,6 +250,7 @@ class PageLifecycle:
         self._session.off("Page.frameStartedLoading", self._on_frame_started_loading)
         self._session.off("Page.frameStoppedLoading", self._on_frame_stopped_loading)
         self._session.off("Page.frameNavigated", self._on_frame_navigated)
+        self._session.off("Page.navigatedWithinDocument", self._on_navigated_within_document)
         self._session.off("Page.frameAttached", self._on_frame_attached)
         self._session.off("Page.frameDetached", self._on_frame_detached)
         self._session.off("Runtime.executionContextCreated", self._on_exec_ctx_created)

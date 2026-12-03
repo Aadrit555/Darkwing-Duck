@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import re
 from collections.abc import Awaitable, Callable
 from typing import Any
 
@@ -15,7 +16,7 @@ from ..dom.locator import AsyncLocator
 from ..exceptions import CDPError, ConnectionClosedError
 from ..input.keyboard import AsyncKeyboard
 from ..input.mouse import AsyncMouse
-from ..network.monitor import NetworkMonitor
+from ..network.monitor import NetworkMonitor, matches_url_pattern
 from ..network.response import Response
 from ..policy import Policy
 from ..security.network_rules import HostRule
@@ -283,6 +284,34 @@ class AsyncPage:
 
     async def wait_for_timeout(self, timeout_ms: float) -> None:
         await asyncio.sleep(max(0.0, timeout_ms) / 1000.0)
+
+    async def wait_for_url(
+        self,
+        pattern: str | re.Pattern[str] | Callable[[str], bool],
+        *,
+        timeout: float | None = None,
+    ) -> str:
+        """Wait until the page main-frame URL matches pattern (string, regex, or callable)."""
+        current = self.url
+        if matches_url_pattern(pattern, current):
+            return current
+        eff = self._config.navigation_timeout_seconds if timeout is None else timeout
+        matched = await self._events.wait_for(
+            "url",
+            predicate=lambda url: isinstance(url, str) and matches_url_pattern(pattern, url),
+            timeout=eff,
+        )
+        return str(matched)
+
+    async def wait_for_response(
+        self,
+        predicate_or_url: str | re.Pattern[str] | Callable[[Response], bool],
+        *,
+        timeout: float | None = None,
+    ) -> Response:
+        """Wait until a correlated network Response matching predicate_or_url is received."""
+        eff = self._config.navigation_timeout_seconds if timeout is None else timeout
+        return await self._monitor.wait_for_response(predicate_or_url, timeout=eff)
 
     async def set_viewport_size(self, width: int, height: int) -> None:
         await self._session.send(

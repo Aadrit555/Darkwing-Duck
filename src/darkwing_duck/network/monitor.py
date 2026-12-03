@@ -4,8 +4,10 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import re
 from collections import deque
 from collections.abc import Callable
+from fnmatch import fnmatchcase
 from typing import Any
 
 from ..audit import origin_from_url
@@ -27,6 +29,20 @@ from .response import RedirectHop, Request, Response, normalize_headers
 
 _MAX_TRACKED_REQUESTS = 512
 _WEBSOCKET_SCHEMES: tuple[str, ...] = ("ws", "wss", "http", "https")
+
+
+def matches_url_pattern(
+    pattern: str | re.Pattern[str] | Callable[[str], bool],
+    url: str,
+) -> bool:
+    """Match a URL against an exact/glob/substring string, regex, or predicate."""
+    if callable(pattern):
+        return bool(pattern(url))
+    if isinstance(pattern, re.Pattern):
+        return pattern.search(url) is not None
+    if any(ch in pattern for ch in ("*", "?", "[")):
+        return fnmatchcase(url, pattern)
+    return url == pattern or pattern in url
 
 
 class NetworkMonitor:
@@ -110,6 +126,26 @@ class NetworkMonitor:
         if self._blocked_errors:
             return self._blocked_errors.popleft()
         return None
+
+    async def wait_for_response(
+        self,
+        predicate_or_url: str | re.Pattern[str] | Callable[[Response], bool],
+        *,
+        frame_id: str | None = None,
+        timeout: float | None = None,
+    ) -> Response:
+        """Wait for the next correlated Network Response matching predicate or URL pattern."""
+
+        def _matches(resp: Response) -> bool:
+            if frame_id is not None and resp.frame_id != frame_id:
+                return False
+            if callable(predicate_or_url):
+                return bool(predicate_or_url(resp))
+            return matches_url_pattern(predicate_or_url, resp.url)
+
+        result = await self._events.wait_for("response", predicate=_matches, timeout=timeout)
+        assert isinstance(result, Response)
+        return result
 
     def get_response_for_loader(self, loader_id: str | None) -> Response | None:
         if loader_id is not None and loader_id in self._responses_by_loader:

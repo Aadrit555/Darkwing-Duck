@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import re
 from typing import Any
 
 import pytest
@@ -259,4 +260,80 @@ async def test_page_navigation_events_and_verdict_exceptions() -> None:
 
     await page.close()
     assert page.is_closed() is True
+    await conn.close()
+
+
+async def test_wait_for_url_and_correlated_wait_for_response() -> None:
+    policy = Policy(
+        allowed_hosts=["example.com"],
+        respect_robots=False,
+        requests_per_second=100.0,
+    )
+    conn, transport, page = await _make_page(policy)
+
+    # SPA / within-document URL transition wakes wait_for_url
+    url_waiter = asyncio.create_task(page.wait_for_url(re.compile(r"/step-2$"), timeout=1.0))
+    await asyncio.sleep(0)
+    transport._push(
+        {
+            "method": "Page.navigatedWithinDocument",
+            "sessionId": "S-PAGE",
+            "params": {"frameId": "F-MAIN", "url": "https://example.com/step-2"},
+        }
+    )
+    assert await url_waiter == "https://example.com/step-2"
+    # Already matching current URL resolves immediately with glob pattern
+    assert await page.wait_for_url("*/step-2") == "https://example.com/step-2"
+
+    with pytest.raises(DarkwingTimeoutError):
+        await page.wait_for_url("https://example.com/never", timeout=0.04)
+
+    # Correlated Network.requestWillBeSent + Network.responseReceived wakes wait_for_response
+    resp_waiter = asyncio.create_task(
+        page.wait_for_response(
+            lambda r: r.status == 201 and r.request is not None and r.request.method == "POST",
+            timeout=1.0,
+        )
+    )
+    await asyncio.sleep(0)
+    transport._push(
+        {
+            "method": "Network.requestWillBeSent",
+            "sessionId": "S-PAGE",
+            "params": {
+                "requestId": "req-api-1",
+                "frameId": "F-MAIN",
+                "type": "XHR",
+                "request": {"url": "https://example.com/api/items", "method": "POST"},
+            },
+        }
+    )
+    transport._push(
+        {
+            "method": "Network.responseReceived",
+            "sessionId": "S-PAGE",
+            "params": {
+                "requestId": "req-api-1",
+                "frameId": "F-MAIN",
+                "type": "XHR",
+                "response": {
+                    "url": "https://example.com/api/items",
+                    "status": 201,
+                    "statusText": "Created",
+                    "headers": {"X-Req": "1"},
+                    "mimeType": "application/json",
+                },
+            },
+        }
+    )
+    matched = await resp_waiter
+    assert matched.url == "https://example.com/api/items"
+    assert matched.status == 201
+    assert matched.request is not None and matched.request.method == "POST"
+    assert matched.frame_id == "F-MAIN"
+
+    with pytest.raises(DarkwingTimeoutError):
+        await page.wait_for_response("https://example.com/missing", timeout=0.04)
+
+    await page.close()
     await conn.close()

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import re
 import threading
 from collections.abc import Callable, Coroutine, Sequence
 from concurrent.futures import CancelledError as FutureCancelledError
@@ -578,6 +579,24 @@ class Page(_SyncWrapper):
 
     def wait_for_timeout(self, timeout_ms: float) -> None:
         self._portal.run(self._async.wait_for_timeout(timeout_ms))
+
+    def wait_for_url(
+        self,
+        pattern: str | re.Pattern[str] | Callable[[str], bool],
+        *,
+        timeout: float | None = None,
+    ) -> str:
+        return self._portal.run(self._async.wait_for_url(pattern, timeout=timeout))
+
+    def wait_for_response(
+        self,
+        predicate_or_url: str | re.Pattern[str] | Callable[[Response], bool],
+        *,
+        timeout: float | None = None,
+    ) -> Response:
+        return self._portal.run(
+            self._async.wait_for_response(predicate_or_url, timeout=timeout)
+        )
 
     def set_viewport_size(self, width: int, height: int) -> None:
         self._portal.run(self._async.set_viewport_size(width, height))
